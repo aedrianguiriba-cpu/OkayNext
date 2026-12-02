@@ -7,6 +7,7 @@ import '../models/midi_mapping.dart';
 import '../providers/locator_groups_provider.dart';
 import '../providers/midi_provider.dart';
 import '../theme/app_theme.dart';
+import '../widgets/app_bar_btn.dart';
 
 class MidiScreen extends StatefulWidget {
   const MidiScreen({super.key});
@@ -43,25 +44,30 @@ class _MidiScreenState extends State<MidiScreen> {
     final sceneCount = context.watch<LocatorGroupsProvider>().scenes.length;
 
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('MIDI'),
+      appBar: SubPageBar(
+        title: 'MIDI',
+        subtitle: 'Devices and mappings',
         actions: [
-          IconButton(
-            onPressed: () => _showReferenceSheet(context, midi),
-            icon: const Icon(Icons.list_alt_rounded),
-            tooltip: 'MIDI Reference',
-          ),
-          IconButton(
-            onPressed: midi.refreshDevices,
-            icon: const Icon(Icons.refresh_rounded),
-            tooltip: 'Refresh devices',
-          ),
           if (midi.learningFor != null)
-            TextButton(
-              onPressed: midi.cancelLearning,
-              child: const Text('Cancel',
-                  style: TextStyle(color: AppTheme.danger)),
+            AppBarBtn(
+              icon: Icons.close_rounded,
+              label: 'Cancel learning',
+              tint: AppTheme.danger,
+              tooltip: 'Stop MIDI learn',
+              onTap: midi.cancelLearning,
             ),
+          AppBarBtn(
+            icon: Icons.list_alt_rounded,
+            tint: const Color(0xFF8B5CF6),
+            tooltip: 'MIDI Reference',
+            onTap: () => _showReferenceSheet(context, midi),
+          ),
+          AppBarBtn(
+            icon: Icons.refresh_rounded,
+            tint: const Color(0xFF0EA5E9),
+            tooltip: 'Refresh devices',
+            onTap: midi.refreshDevices,
+          ),
         ],
       ),
       body: ListView(

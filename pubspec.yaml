@@ -2,7 +2,7 @@ name: setlistmanager
 description: "OkayNext — Setlist manager and MIDI controller for Ableton Live"
 publish_to: 'none'
 
-version: 1.0.0+1
+version: 1.1.0+2
 
 environment:
   sdk: ^3.11.0
@@ -21,6 +21,8 @@ dependencies:
   flutter_midi_command_ble: ^1.1.2
   universal_ble: ^2.1.1
   qr_flutter: ^4.1.0
+  http: ^1.6.0
+  web: ^1.1.2
 
 dev_dependencies:
   flutter_test:

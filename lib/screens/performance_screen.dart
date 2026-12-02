@@ -87,6 +87,27 @@ class _PerformanceScreenState extends State<PerformanceScreen> {
     final groups = context.watch<LocatorGroupsProvider>();
     final sig = ableton.effectiveTimeSig(groups.getLocatorSig);
 
+    // A song's color: its shade of the folder color (as in the song list),
+    // else the numbered color. The phone gets folder colors from the PC.
+    Color colorAt(int i) {
+      final name = locators[i].name;
+      return groups.folderShadeFor(name) ??
+          ableton.remoteSongColor(name) ??
+          AppTheme.songColors[i % AppTheme.songColors.length];
+    }
+
+    final songColor = selectedIdx != null && selectedIdx < locators.length
+        ? colorAt(selectedIdx)
+        : AppTheme.accent;
+    final prevColor = selectedIdx != null && selectedIdx > 0
+        ? colorAt(selectedIdx - 1)
+        : null;
+    final nextColor = selectedIdx != null && selectedIdx + 1 < locators.length
+        ? colorAt(selectedIdx + 1)
+        : null;
+    // Desktop always; the phone only while its controls are unlocked.
+    final canAct = !widget.monitor || ableton.controlUnlocked;
+
     return Focus(
       focusNode: _focusNode,
       autofocus: true,
@@ -94,7 +115,7 @@ class _PerformanceScreenState extends State<PerformanceScreen> {
       child: Scaffold(
         backgroundColor: col.background,
         body: GestureDetector(
-          onVerticalDragEnd: widget.monitor ? null : (d) {
+          onVerticalDragEnd: !canAct ? null : (d) {
             if (d.primaryVelocity == null) return;
             if (d.primaryVelocity! < -300) ableton.goToNext();
             if (d.primaryVelocity! > 300) ableton.goToPrevious();
@@ -110,7 +131,7 @@ class _PerformanceScreenState extends State<PerformanceScreen> {
                   child: Row(
                     children: [
                       if (widget.monitor)
-                        const _ViewOnlyPill()
+                        _ModePill(ableton: ableton)
                       else
                         IconButton(
                           icon: const Icon(Icons.keyboard_arrow_down_rounded,
@@ -151,13 +172,14 @@ class _PerformanceScreenState extends State<PerformanceScreen> {
                               padding: const EdgeInsets.symmetric(
                                   horizontal: 10, vertical: 2),
                               decoration: BoxDecoration(
-                                color: AppTheme.accent.withValues(alpha: 0.1),
+                                color: songColor.withValues(alpha: 0.16),
                                 borderRadius: BorderRadius.circular(20),
                               ),
                               child: Text(
                                 'SONG ${selectedIdx + 1} OF ${locators.length}',
-                                style: const TextStyle(
-                                  color: AppTheme.accent,
+                                style: TextStyle(
+                                  color: AppTheme.legible(
+                                      songColor, Theme.of(context).brightness),
                                   fontSize: 10,
                                   fontWeight: FontWeight.w700,
                                   letterSpacing: 1,
@@ -196,7 +218,10 @@ class _PerformanceScreenState extends State<PerformanceScreen> {
                 Padding(
                   padding: const EdgeInsets.fromLTRB(24, 0, 24, 4),
                   child: _SetlistProgress(
-                      count: locators.length, current: selectedIdx),
+                    count: locators.length,
+                    current: selectedIdx,
+                    colorAt: colorAt,
+                  ),
                 ),
 
               Expanded(
@@ -215,7 +240,9 @@ class _PerformanceScreenState extends State<PerformanceScreen> {
                                 padding:
                                     const EdgeInsets.symmetric(vertical: 8),
                                 child: _BeatIndicator(
-                                    state: state, locatorTimeSig: sig),
+                                    state: state,
+                                locatorTimeSig: sig,
+                                color: songColor),
                               ),
 
                             // Current song: takes all remaining height
@@ -223,6 +250,7 @@ class _PerformanceScreenState extends State<PerformanceScreen> {
                               child: _CurrentCard(
                                 locator: selected,
                                 index: selectedIdx,
+                                color: songColor,
                                 isPlaying: state.isPlaying,
                                 sig: sig,
                                 bpm: state.bpm,
@@ -240,8 +268,9 @@ class _PerformanceScreenState extends State<PerformanceScreen> {
                                     child: _NavCard(
                                       label: 'PREV',
                                       name: prev?.name,
+                                      color: prevColor,
                                       leading: true,
-                                      onTap: !widget.monitor && prev != null
+                                      onTap: canAct && prev != null
                                           ? ableton.goToPrevious
                                           : null,
                                     ),
@@ -251,8 +280,9 @@ class _PerformanceScreenState extends State<PerformanceScreen> {
                                     child: _NavCard(
                                       label: 'NEXT',
                                       name: next?.name,
+                                      color: nextColor,
                                       leading: false,
-                                      onTap: !widget.monitor && next != null
+                                      onTap: canAct && next != null
                                           ? ableton.goToNext
                                           : null,
                                     ),
@@ -262,6 +292,12 @@ class _PerformanceScreenState extends State<PerformanceScreen> {
                             ),
 
                             const SizedBox(height: 12),
+
+                            // Phone: controls, only while unlocked
+                            if (widget.monitor && ableton.controlUnlocked) ...[
+                              const _PhoneControls(),
+                              const SizedBox(height: 12),
+                            ],
 
                             // Stats strip
                             if (ableton.isConnected)
@@ -293,7 +329,12 @@ class _PerformanceScreenState extends State<PerformanceScreen> {
 class _SetlistProgress extends StatelessWidget {
   final int count;
   final int current;
-  const _SetlistProgress({required this.count, required this.current});
+  final Color Function(int index) colorAt;
+  const _SetlistProgress({
+    required this.count,
+    required this.current,
+    required this.colorAt,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -311,6 +352,7 @@ class _SetlistProgress extends StatelessWidget {
       children: List.generate(count, (i) {
         final done = i < current;
         final isCurrent = i == current;
+        final c = colorAt(i);
         return Expanded(
           child: AnimatedContainer(
             duration: const Duration(milliseconds: 250),
@@ -318,15 +360,15 @@ class _SetlistProgress extends StatelessWidget {
             margin: const EdgeInsets.symmetric(horizontal: 1.5),
             decoration: BoxDecoration(
               color: isCurrent
-                  ? AppTheme.accent
+                  ? c
                   : done
-                      ? AppTheme.accent.withValues(alpha: 0.4)
-                      : col.border,
+                      ? c.withValues(alpha: 0.5)
+                      : c.withValues(alpha: 0.18),
               borderRadius: BorderRadius.circular(3),
               boxShadow: isCurrent
                   ? [
                       BoxShadow(
-                        color: AppTheme.accent.withValues(alpha: 0.5),
+                        color: c.withValues(alpha: 0.5),
                         blurRadius: 6,
                       ),
                     ]
@@ -342,11 +384,13 @@ class _SetlistProgress extends StatelessWidget {
 class _NavCard extends StatelessWidget {
   final String label;
   final String? name;
+  final Color? color; // the song's color; null = none
   final bool leading; // true = chevron on the left (previous)
   final VoidCallback? onTap;
   const _NavCard({
     required this.label,
     required this.name,
+    required this.color,
     required this.leading,
     required this.onTap,
   });
@@ -357,7 +401,10 @@ class _NavCard extends StatelessWidget {
     final enabled = name != null;
     final chevron = Icon(
       leading ? Icons.chevron_left_rounded : Icons.chevron_right_rounded,
-      color: enabled ? AppTheme.accent : col.border,
+      color: enabled
+          ? AppTheme.legible(
+              color ?? AppTheme.accent, Theme.of(context).brightness)
+          : col.border,
       size: 26,
     );
     return TapScale(
@@ -366,9 +413,13 @@ class _NavCard extends StatelessWidget {
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
         decoration: BoxDecoration(
-          color: col.surfaceVariant,
+          color: color == null
+              ? col.surfaceVariant
+              : Color.alphaBlend(
+                  color!.withValues(alpha: 0.10), col.surfaceVariant),
           borderRadius: BorderRadius.circular(14),
-          border: Border.all(color: col.border),
+          border: Border.all(
+              color: color == null ? col.border : color!.withValues(alpha: 0.45)),
         ),
         child: Row(
           children: [
@@ -414,7 +465,12 @@ class _NavCard extends StatelessWidget {
 class _BeatIndicator extends StatelessWidget {
   final AbletonState state;
   final (int, int)? locatorTimeSig;
-  const _BeatIndicator({required this.state, this.locatorTimeSig});
+  final Color color;
+  const _BeatIndicator({
+    required this.state,
+    this.locatorTimeSig,
+    this.color = AppTheme.accent,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -442,7 +498,7 @@ class _BeatIndicator extends StatelessWidget {
             height: dotSize,
             decoration: BoxDecoration(
               color: isActive
-                  ? AppTheme.accent
+                  ? color
                   : isDown
                       ? col.borderBright
                       : col.border,
@@ -450,7 +506,7 @@ class _BeatIndicator extends StatelessWidget {
               boxShadow: isActive
                   ? [
                       BoxShadow(
-                        color: AppTheme.accent.withValues(alpha: 0.55),
+                        color: color.withValues(alpha: 0.55),
                         blurRadius: 12,
                         spreadRadius: 1,
                       ),
@@ -467,12 +523,14 @@ class _BeatIndicator extends StatelessWidget {
 class _CurrentCard extends StatelessWidget {
   final AbletonLocator? locator;
   final int? index;
+  final Color color;
   final bool isPlaying;
   final (int, int)? sig;
   final double bpm;
   const _CurrentCard({
     required this.locator,
     required this.index,
+    required this.color,
     required this.isPlaying,
     required this.sig,
     required this.bpm,
@@ -481,10 +539,6 @@ class _CurrentCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final col = context.col;
-    final color = index != null
-        ? AppTheme.songColors[index! % AppTheme.songColors.length]
-        : AppTheme.accent;
-
     return AnimatedContainer(
       duration: const Duration(milliseconds: 300),
       padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 18),
@@ -540,7 +594,8 @@ class _CurrentCard extends StatelessWidget {
                       Text(
                         (index! + 1).toString().padLeft(2, '0'),
                         style: TextStyle(
-                          color: color.withValues(alpha: 0.9),
+                          color: AppTheme.legible(
+                              color, Theme.of(context).brightness),
                           fontSize: 22,
                           fontWeight: FontWeight.w800,
                           fontFeatures: const [FontFeature.tabularFigures()],
@@ -783,6 +838,337 @@ class _ViewOnlyPill extends StatelessWidget {
           ),
         ],
       ),
+    );
+  }
+}
+
+/// Phone only. "VIEW ONLY" when the PC doesn't allow control; otherwise a
+/// lock you tap to unlock the controls (they stay unlocked until you lock again).
+class _ModePill extends StatelessWidget {
+  final AbletonProvider ableton;
+  const _ModePill({required this.ableton});
+
+  @override
+  Widget build(BuildContext context) {
+    if (!ableton.controlAllowed) return const _ViewOnlyPill();
+    final col = context.col;
+    final on = ableton.controlUnlocked;
+    final color = on ? AppTheme.accent : col.textSecondary;
+    return TapScale(
+      onTap: () => ableton.setControlUnlocked(!on),
+      pressedScale: 0.95,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        decoration: BoxDecoration(
+          color: on ? AppTheme.accent.withValues(alpha: 0.14) : col.surfaceElevated,
+          borderRadius: BorderRadius.circular(20),
+          border: Border.all(
+              color: on ? AppTheme.accent.withValues(alpha: 0.6) : col.border),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(on ? Icons.lock_open_rounded : Icons.lock_rounded,
+                size: 14, color: color),
+            const SizedBox(width: 5),
+            Text(
+              on ? 'CONTROL ON' : 'TAP TO UNLOCK',
+              style: TextStyle(
+                color: color,
+                fontSize: 9,
+                fontWeight: FontWeight.w800,
+                letterSpacing: 1,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Phone controls: play/stop, loop/record and the two faders. Prev/Next are
+/// the cards above (tappable while unlocked).
+class _PhoneControls extends StatelessWidget {
+  const _PhoneControls();
+
+  @override
+  Widget build(BuildContext context) {
+    final a = context.watch<AbletonProvider>();
+    final st = a.state;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (a.scenes.isNotEmpty) ...[
+          const _SceneRow(),
+          const SizedBox(height: 10),
+        ],
+        Row(
+          children: [
+            Expanded(
+              flex: 3,
+              child: _CtlButton(
+                icon: Icons.play_arrow_rounded,
+                label: 'PLAY',
+                color: AppTheme.success,
+                active: a.isPlaying,
+                onTap: a.play,
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              flex: 2,
+              child: _CtlButton(
+                icon: Icons.stop_rounded,
+                label: 'STOP',
+                color: AppTheme.danger,
+                onTap: a.stop,
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        Row(
+          children: [
+            Expanded(
+              child: _CtlButton(
+                icon: Icons.loop_rounded,
+                label: 'LOOP',
+                color: AppTheme.accent,
+                active: a.loopEnabled,
+                compact: true,
+                onTap: () => a.setLoop(!a.loopEnabled),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: _CtlButton(
+                icon: Icons.fiber_manual_record_rounded,
+                label: 'REC',
+                color: AppTheme.danger,
+                active: st.isRecording,
+                compact: true,
+                onTap: a.record,
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 4),
+        _FaderRow(
+          label: 'MASTER',
+          value: st.masterVolume,
+          volStr: st.masterVolStr,
+          color: AppTheme.accent,
+          onChanged: a.setMasterVolume,
+        ),
+        _FaderRow(
+          label: 'CUE',
+          value: st.cueVolume,
+          volStr: st.cueVolStr,
+          color: Colors.blueAccent,
+          onChanged: a.setCueVolume,
+        ),
+      ],
+    );
+  }
+}
+
+/// Phone: the PC's scenes as numbered chips. Tapping one switches the PC app
+/// to that scene (and its setlist); scenes with no setlist are dimmed.
+class _SceneRow extends StatelessWidget {
+  const _SceneRow();
+
+  @override
+  Widget build(BuildContext context) {
+    final a = context.watch<AbletonProvider>();
+    final scenes = a.scenes;
+    final active = a.activeScene;
+    final activeName = active != null && active < scenes.length
+        ? (scenes[active].name.isEmpty ? 'Scene ${active + 1}' : scenes[active].name)
+        : null;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          activeName == null ? 'SCENE' : 'SCENE · $activeName',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(
+              fontSize: 11, fontWeight: FontWeight.w700, letterSpacing: 1),
+        ),
+        const SizedBox(height: 6),
+        SizedBox(
+          height: 44,
+          child: ListView.separated(
+            scrollDirection: Axis.horizontal,
+            itemCount: scenes.length,
+            separatorBuilder: (_, _) => const SizedBox(width: 8),
+            itemBuilder: (_, i) {
+              final color = AppTheme.songColors[i % AppTheme.songColors.length];
+              final isOn = active == i;
+              final usable = scenes[i].setlist != null;
+              return Opacity(
+                opacity: usable ? 1 : 0.35,
+                child: Material(
+                  color: isOn ? color : color.withValues(alpha: 0.14),
+                  shape: StadiumBorder(
+                    side: BorderSide(color: color.withValues(alpha: 0.7)),
+                  ),
+                  child: InkWell(
+                    customBorder: const StadiumBorder(),
+                    onTap: usable ? () => a.selectScene(i) : null,
+                    child: Container(
+                      constraints: const BoxConstraints(minWidth: 44),
+                      alignment: Alignment.center,
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      child: Text(
+                        '${i + 1}',
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w800,
+                          color: isOn ? Colors.black : color,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _CtlButton extends StatelessWidget {
+  final IconData icon;
+  final String label;
+  final Color color;
+  final bool active;
+  final bool compact;
+  final VoidCallback onTap;
+  const _CtlButton({
+    required this.icon,
+    required this.label,
+    required this.color,
+    required this.onTap,
+    this.active = false,
+    this.compact = false,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final col = context.col;
+    return TapScale(
+      onTap: onTap,
+      pressedScale: 0.95,
+      child: Container(
+        height: compact ? 46 : 60,
+        decoration: BoxDecoration(
+          color: active ? color : color.withValues(alpha: 0.1),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(
+              color: active ? color : color.withValues(alpha: 0.45)),
+        ),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(icon,
+                size: compact ? 20 : 28,
+                color: active ? Colors.black : color),
+            const SizedBox(width: 6),
+            Text(
+              label,
+              style: TextStyle(
+                color: active ? Colors.black : col.textPrimary,
+                fontSize: compact ? 12 : 14,
+                fontWeight: FontWeight.w800,
+                letterSpacing: 0.8,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _FaderRow extends StatefulWidget {
+  final String label;
+  final double value;
+  final String volStr;
+  final Color color;
+  final ValueChanged<double> onChanged;
+  const _FaderRow({
+    required this.label,
+    required this.value,
+    required this.volStr,
+    required this.color,
+    required this.onChanged,
+  });
+
+  @override
+  State<_FaderRow> createState() => _FaderRowState();
+}
+
+class _FaderRowState extends State<_FaderRow> {
+  double? _drag; // while the finger is down, follow it, not Ableton's echo
+
+  @override
+  Widget build(BuildContext context) {
+    final col = context.col;
+    return Row(
+      children: [
+        SizedBox(
+          width: 54,
+          child: Text(
+            widget.label,
+            style: TextStyle(
+              color: col.textMuted,
+              fontSize: 9,
+              fontWeight: FontWeight.w800,
+              letterSpacing: 1,
+            ),
+          ),
+        ),
+        Expanded(
+          child: SliderTheme(
+            data: SliderTheme.of(context).copyWith(
+              trackHeight: 4,
+              activeTrackColor: widget.color,
+              inactiveTrackColor: col.border,
+              thumbColor: widget.color,
+              thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 9),
+              overlayShape: const RoundSliderOverlayShape(overlayRadius: 18),
+            ),
+            child: Slider(
+              value: (_drag ?? widget.value).clamp(0.0, 1.0),
+              onChanged: (v) {
+                setState(() => _drag = v);
+                widget.onChanged(v);
+              },
+              onChangeEnd: (v) {
+                widget.onChanged(v);
+                setState(() => _drag = null);
+              },
+            ),
+          ),
+        ),
+        SizedBox(
+          width: 62,
+          child: Text(
+            widget.volStr,
+            textAlign: TextAlign.right,
+            style: TextStyle(
+              color: widget.color.withValues(alpha: 0.9),
+              fontSize: 11,
+              fontWeight: FontWeight.w600,
+              fontFeatures: const [FontFeature.tabularFigures()],
+            ),
+          ),
+        ),
+      ],
     );
   }
 }

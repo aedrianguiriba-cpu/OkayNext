@@ -58,6 +58,38 @@ class AppTheme {
     Color(0xFFFB7185),
   ];
 
+  /// Color of a folder (by its saved index). Wraps around the palette.
+  static Color groupColor(int? index) =>
+      songColors[((index ?? 0) % songColors.length + songColors.length) %
+          songColors.length];
+
+  /// [c] moved to a lightness that stays readable as text/numbers on the
+  /// background: at most 0.42 on a light theme, at least 0.62 on a dark one.
+  static Color legible(Color c, Brightness mode) {
+    final hsl = HSLColor.fromColor(c);
+    final l = mode == Brightness.light
+        ? hsl.lightness.clamp(0.0, 0.42)
+        : hsl.lightness.clamp(0.62, 1.0);
+    return hsl.withLightness(l).toColor();
+  }
+
+  /// A song inside a folder: a shade of the folder's color. The songs form a
+  /// ramp from the deepest shade (first) to the lightest (last), so a blue
+  /// folder reads as dark blue, blue, light blue... clearly one family.
+  /// [position] is the song's place in the folder, [count] how many there are.
+  static Color groupShade(Color base, int position, [int count = 1]) {
+    final hsl = HSLColor.fromColor(base);
+    final t = count <= 1 ? 0.5 : (position / (count - 1)).clamp(0.0, 1.0);
+    // A band about 0.34 of lightness wide, kept readable on light and dark
+    // backgrounds; a dark base shifts the band up instead of crushing it.
+    final lo = (hsl.lightness - 0.17).clamp(0.34, 0.66);
+    final hi = (lo + 0.34).clamp(0.0, 0.82);
+    final l = lo + (hi - lo) * t;
+    // Lighter shades are a touch softer, like a tint of the same color.
+    final sat = (hsl.saturation - 0.12 * t).clamp(0.0, 1.0);
+    return hsl.withLightness(l).withSaturation(sat).toColor();
+  }
+
   // ── Dark palette ──────────────────────────────────────────────────────
   static const AppColors darkColors = AppColors(
     background: Color(0xFF080808),

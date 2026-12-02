@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
+import '../widgets/app_bar_btn.dart';
 import '../providers/ableton_provider.dart';
 import '../providers/locator_groups_provider.dart';
 import '../theme/app_theme.dart';
@@ -112,59 +113,32 @@ class _SceneScreenState extends State<SceneScreen> {
       onKeyEvent: _onKey,
       child: Scaffold(
         backgroundColor: col.background,
+        appBar: SubPageBar(
+          title: 'Scenes',
+          subtitle: groups.activeSceneIndex == null
+              ? 'Now: ${groups.activeSetlistName}'
+              : 'Now: ${groups.activeDisplayName}  ·  '
+                  '${groups.activeSetlistName}',
+          actions: [
+            Opacity(
+              opacity: scenes.length >= LocatorGroupsProvider.maxScenes ? 0.4 : 1,
+              child: IgnorePointer(
+                ignoring: scenes.length >= LocatorGroupsProvider.maxScenes,
+                child: AppBarBtn(
+                  icon: Icons.add_rounded,
+                  label: 'Add scene',
+                  primary: true,
+                  tooltip: 'Add a scene',
+                  onTap: groups.addScene,
+                ),
+              ),
+            ),
+          ],
+        ),
         body: SafeArea(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              // ── Top bar ──────────────────────────────────────────────────
-              Padding(
-                padding: const EdgeInsets.fromLTRB(8, 6, 16, 6),
-                child: Row(
-                  children: [
-                    IconButton(
-                      icon: const Icon(Icons.arrow_back_rounded),
-                      color: col.textSecondary,
-                      tooltip: 'Back',
-                      onPressed: () => Navigator.of(context).pop(),
-                    ),
-                    const SizedBox(width: 4),
-                    Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        const Text(
-                          'SCENES',
-                          style: TextStyle(
-                            color: AppTheme.accent,
-                            fontSize: 15,
-                            fontWeight: FontWeight.w800,
-                            letterSpacing: 1.6,
-                          ),
-                        ),
-                        Text(
-                          groups.activeSceneIndex == null
-                              ? 'Now: ${groups.activeSetlistName}'
-                              : 'Now: ${groups.activeDisplayName}  ·  '
-                                  '${groups.activeSetlistName}',
-                          style:
-                              TextStyle(color: col.textSecondary, fontSize: 11),
-                        ),
-                      ],
-                    ),
-                    const Spacer(),
-                    TextButton.icon(
-                      onPressed: scenes.length >= LocatorGroupsProvider.maxScenes
-                          ? null
-                          : groups.addScene,
-                      icon: const Icon(Icons.add_rounded, size: 18),
-                      label: const Text('Add scene'),
-                      style: TextButton.styleFrom(
-                          foregroundColor: AppTheme.accent),
-                    ),
-                  ],
-                ),
-              ),
-              Divider(height: 1, color: col.border),
-
               // ── Tiles ────────────────────────────────────────────────────
               Expanded(
                 child: GridView.builder(

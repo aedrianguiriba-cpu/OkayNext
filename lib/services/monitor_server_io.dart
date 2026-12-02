@@ -1,12 +1,14 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'monitor_client.dart';
+import 'monitor_protocol.dart';
 export 'monitor_client.dart';
 
 /// The phone monitor, built into the desktop app.
@@ -28,6 +30,7 @@ class MonitorServer {
   });
 
   static const _prefKey = 'monitor_server_enabled';
+  static const _accessKeyPref = 'monitor_access_key';
 
   int port = 8090;
   int abletonPort = 9000;
@@ -44,13 +47,33 @@ class MonitorServer {
   /// User switch (persisted). Default on.
   bool enabled = true;
 
+  /// Phones that scan the QR code may control Ableton. Always on; this field
+  /// exists so tests can switch it off.
+  bool controlEnabled = true;
+
+  /// Secret carried by the QR-code link. Control needs both this switch and a
+  /// phone that presents the key, so someone who merely finds the PC's address
+  /// on the network can still only watch.
+  String accessKey = '';
+
   final _changes = StreamController<void>.broadcast();
   Stream<void> get changes => _changes.stream;
+
+  /// Supplied by the app: the scenes phones can pick from, as
+  /// {'scenes': [{'name': ..., 'setlist': name-or-null}], 'active': index-or-null}.
+  Map<String, dynamic> Function()? sceneSource;
+
+  /// Supplied by the app: switch to scene [index] (same as tapping it on the PC).
+  Future<void> Function(int index)? onActivateScene;
 
   /// Devices watching right now (each open phone page is one).
   final List<MonitorClient> _clients = [];
   List<MonitorClient> get clients => List.unmodifiable(_clients);
   int _nextClientId = 1;
+
+  /// The key each open connection presented, so permission can be re-checked
+  /// against the CURRENT key (see [resetAccessKey]).
+  final Map<int, String?> _presentedKeys = {};
 
   /// Lets UI tests show devices without real network connections.
   @visibleForTesting
@@ -59,12 +82,50 @@ class MonitorServer {
     _changes.add(null);
   }
 
-  /// Loads the saved on/off choice and starts the server if enabled.
+  static String _newKey() {
+    const chars = 'abcdefghijkmnpqrstuvwxyz23456789'; // no look-alikes (l, 1, o, 0)
+    final r = Random.secure();
+    return List.generate(12, (_) => chars[r.nextInt(chars.length)]).join();
+  }
+
+  bool _keyMatches(String? given) {
+    if (given == null || accessKey.isEmpty || given.length != accessKey.length) {
+      return false;
+    }
+    var diff = 0;
+    for (var i = 0; i < accessKey.length; i++) {
+      diff |= accessKey.codeUnitAt(i) ^ given.codeUnitAt(i);
+    }
+    return diff == 0;
+  }
+
+  /// New access key: every link/QR code handed out before stops granting control.
+  Future<void> resetAccessKey() async {
+    accessKey = _newKey();
+    // Phones that are already connected lose control (and their "can control"
+    // tag) immediately, not just the next time they connect.
+    for (final c in _clients) {
+      c.hasKey = _keyMatches(_presentedKeys[c.id]);
+    }
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_accessKeyPref, accessKey);
+    } catch (_) {}
+    _changes.add(null);
+  }
+
+  /// Loads the saved choices and starts the server if enabled.
   Future<void> init() async {
     try {
       final prefs = await SharedPreferences.getInstance();
       enabled = prefs.getBool(_prefKey) ?? true;
+      accessKey = prefs.getString(_accessKeyPref) ?? '';
+      if (accessKey.isEmpty) {
+        accessKey = _newKey();
+        await prefs.setString(_accessKeyPref, accessKey);
+      }
     } catch (_) {}
+    if (accessKey.isEmpty) accessKey = _newKey();
     webRoot ??= _findWebRoot();
     if (enabled) await start();
   }
@@ -132,6 +193,7 @@ class MonitorServer {
     // Open phone connections are separate sockets; they end with the app or
     // when the phone leaves, but don't list them as watching once we're off.
     _clients.clear();
+    _presentedKeys.clear();
     _changes.add(null);
   }
 
@@ -142,6 +204,8 @@ class MonitorServer {
       final upgrade = request.headers.value('upgrade')?.toLowerCase();
       if (upgrade == 'websocket') {
         await _proxyWebSocket(request);
+      } else if (request.uri.path == '/api/status') {
+        await _serveStatus(request);
       } else {
         await _serveFile(request);
       }
@@ -149,6 +213,38 @@ class MonitorServer {
       try {
         await request.response.close();
       } catch (_) {}
+    }
+  }
+
+  /// Tells a phone page whether it may show its controls.
+  Future<void> _serveStatus(HttpRequest request) async {
+    final ok = controlEnabled && _keyMatches(request.uri.queryParameters['key']);
+    final res = request.response;
+    res.headers
+      ..set('Content-Type', 'application/json')
+      ..set('Cache-Control', 'no-store');
+    Map<String, dynamic> scenes = const {};
+    try {
+      scenes = sceneSource?.call() ?? const {};
+    } catch (_) {}
+    res.write(jsonEncode({
+      'control': ok,
+      'build': _pageBuildId(),
+      'scenes': scenes['scenes'] ?? const [],
+      'activeScene': scenes['active'],
+      'songColors': scenes['colors'] ?? const {},
+    }));
+    await res.close();
+  }
+
+  /// Identifies the page being served (changes whenever it is rebuilt), so an
+  /// open phone tab can tell it is out of date and reload itself.
+  String _pageBuildId() {
+    try {
+      final f = File('${webRoot!.path}/main.dart.js');
+      return f.lastModifiedSync().millisecondsSinceEpoch.toString();
+    } catch (_) {
+      return '0';
     }
   }
 
@@ -223,7 +319,8 @@ class MonitorServer {
     upstream.setOption(SocketOption.tcpNoDelay, true);
 
     // Give Ableton the original upgrade request.
-    final head = StringBuffer('GET ${request.uri} HTTP/1.1\r\n');
+    // Ableton gets a plain request: the access key stays between phone and PC.
+    final head = StringBuffer('GET / HTTP/1.1\r\n');
     request.headers.forEach((name, values) {
       // Never negotiate extensions (e.g. compression) with Ableton: messages
       // must stay plain so every one can be inspected before it is forwarded.
@@ -235,6 +332,7 @@ class MonitorServer {
     head.write('\r\n');
     upstream.add(latin1.encode(head.toString()));
 
+    final presentedKey = request.uri.queryParameters['key'];
     final info = request.connectionInfo;
     final remoteIp = info?.remoteAddress.address ?? '?';
     var isThisPc = info?.remoteAddress.isLoopback ?? false;
@@ -252,10 +350,12 @@ class MonitorServer {
       userAgent: request.headers.value('user-agent') ?? '',
       since: DateTime.now(),
       isThisPc: isThisPc,
+      hasKey: _keyMatches(presentedKey),
     );
     final phone = await request.response.detachSocket(writeHeaders: false);
     phone.setOption(SocketOption.tcpNoDelay, true);
     _clients.add(client);
+    _presentedKeys[client.id] = presentedKey;
     _changes.add(null);
 
     var closed = false;
@@ -265,6 +365,7 @@ class MonitorServer {
       phone.destroy();
       upstream.destroy();
       _clients.removeWhere((c) => c.id == client.id);
+      _presentedKeys.remove(client.id);
       _changes.add(null);
     }
 
@@ -284,6 +385,33 @@ class MonitorServer {
 
     // Phone -> Ableton: only whole, allowed messages get through.
     final filter = _ClientFrameFilter(
+      // Checked per message, so switching control off takes effect at once.
+      allowed: () => {
+        ...kMonitorViewTypes,
+        kMonitorLockType,
+        // Controls need: the current code, and the phone unlocked. A page that
+        // never reports its lock state (an older page) is trusted on the code
+        // alone, so it keeps working; the PC shows it needs reloading.
+        if (controlEnabled &&
+            _keyMatches(presentedKey) &&
+            (client.reportedLock ? client.unlocked : true))
+          ...kMonitorControlTypes,
+      },
+      onScene: (msg) {
+        // Already checked: the phone holds the code and is unlocked.
+        final i = msg['index'];
+        if (i is int && i >= 0 && i < 64) {
+          onActivateScene?.call(i).catchError((_) {});
+        }
+      },
+      onStatus: (msg) {
+        final now = msg['value'] == true;
+        if (client.unlocked != now || !client.reportedLock) {
+          client.unlocked = now;
+          client.reportedLock = true;
+          _changes.add(null);
+        }
+      },
       forward: (bytes) => upstream.add(bytes),
       onViolation: () {}, // dropped silently; the phone page never sends these
     );
@@ -315,18 +443,32 @@ class MonitorServer {
 
 /// Parses a stream of client->server WebSocket frames and forwards only:
 ///  * complete single-frame text messages whose JSON `type` is on the short
-///    allow-list below (the pure queries the monitor needs), and
+///    allow-list in effect (queries; plus a short list of controls for a
+///    phone that is allowed to control), and
 ///  * control frames (ping, pong, close).
 /// Everything else (any command, binary, fragmented or malformed data) is
 /// discarded.
 class _ClientFrameFilter {
-  /// The only message types a phone may send. Explicit, so a command added to
-  /// Ableton's script later can never slip through by being named `get_...`.
-  static const allowedTypes = {'ping', 'get_state', 'get_locators', 'get_tracks'};
+  /// The message types currently allowed. An explicit list, so a command added
+  /// to Ableton's script later can never slip through by its name.
+  final Set<String> Function() allowed;
 
   final void Function(Uint8List frame) forward;
   final void Function() onViolation;
-  _ClientFrameFilter({required this.forward, required this.onViolation});
+
+  /// Receives the phone's lock-state message. Such a message is consumed here
+  /// and never forwarded to Ableton.
+  final void Function(Map msg) onStatus;
+
+  /// Receives an allowed scene request; consumed here, never forwarded.
+  final void Function(Map msg) onScene;
+  _ClientFrameFilter({
+    required this.allowed,
+    required this.forward,
+    required this.onViolation,
+    required this.onStatus,
+    required this.onScene,
+  });
 
   static const _maxFrame = 64 * 1024;
   Uint8List _pending = Uint8List(0);
@@ -378,6 +520,7 @@ class _ClientFrameFilter {
       final frame = Uint8List.sublistView(_pending, 0, total);
       final isControl = (opcode & 0x08) != 0; // close, ping, pong
       var allow = false;
+      var consumed = false;
       if (isControl) {
         allow = true;
       } else if (opcode == 0x1 && fin && masked) {
@@ -389,12 +532,21 @@ class _ClientFrameFilter {
         try {
           final msg = jsonDecode(utf8.decode(payload));
           final type = msg is Map ? msg['type'] : null;
-          allow = type is String && allowedTypes.contains(type);
+          allow = type is String && allowed().contains(type);
+          if (allow && type == kMonitorLockType && msg is Map) {
+            onStatus(msg);
+            consumed = true;
+          } else if (allow && type == kMonitorSceneType && msg is Map) {
+            onScene(msg);
+            consumed = true;
+          }
         } catch (_) {
           allow = false;
         }
       }
-      if (allow) {
+      if (consumed) {
+        // handled by the server itself
+      } else if (allow) {
         forward(Uint8List.fromList(frame));
       } else {
         onViolation();

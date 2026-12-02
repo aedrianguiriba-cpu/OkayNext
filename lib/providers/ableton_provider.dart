@@ -1,5 +1,9 @@
 import 'dart:async';
+import 'dart:convert';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/painting.dart' show Color;
+import 'package:http/http.dart' as http;
+import '../utils/reload_page.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/ableton_state.dart';
 import '../services/ableton_service.dart';
@@ -50,8 +54,148 @@ class AbletonProvider extends ChangeNotifier {
 
   AbletonProvider(this._service) {
     _service.stateStream.listen(_onStateUpdate);
-    if (_service.readOnly) _service.setlistStream.listen(_onRemoteSetlist);
+    if (_service.readOnly) {
+      _service.setlistStream.listen(_onRemoteSetlist);
+      _service.onControlSent = _touchControl;
+      _startControlStatusPolling();
+    }
     _init();
+  }
+
+  // ── Phone page: control permission ────────────────────────────────────────
+
+  bool _controlAllowed = false;
+  bool _controlUnlocked = false;
+
+  /// Which build of the page this tab loaded (as reported by the PC). If the
+  /// PC later reports a different one, this tab is out of date and reloads.
+  String? _pageBuild;
+
+  /// Scenes the PC app offers: each {name, setlist}; and the one that is on.
+  List<({String name, String? setlist})> _scenes = const [];
+  int? _activeScene;
+  List<({String name, String? setlist})> get scenes => _scenes;
+  int? get activeScene => _activeScene;
+
+  /// Phone: switch the PC app to scene [index] (needs the controls unlocked).
+  void selectScene(int index) {
+    if (!_controlUnlocked || index < 0 || index >= _scenes.length) return;
+    if (_scenes[index].setlist == null) return; // nothing assigned
+    _touchControl();
+    _service.selectScene(index);
+    _activeScene = index; // shown at once; the PC's answer confirms it
+    notifyListeners();
+    Future<void>.delayed(const Duration(milliseconds: 700), _checkControlAllowed);
+    Future<void>.delayed(const Duration(milliseconds: 2000), _checkControlAllowed);
+  }
+
+  /// Folder colors of songs, as set on the PC (name -> color).
+  Map<String, Color> _songColors = const {};
+  Color? remoteSongColor(String name) => _songColors[name];
+
+  Timer? _statusTimer;
+  Timer? _relockTimer;
+
+  /// The PC app allows this phone to control (switch on + this page came from
+  /// the QR link).
+  bool get controlAllowed => _controlAllowed;
+
+  /// The user has unlocked the controls on this phone.
+  bool get controlUnlocked => _controlUnlocked;
+
+  void _startControlStatusPolling() {
+    // The first check runs from _init, once the access key is known.
+    _statusTimer = Timer.periodic(
+        const Duration(seconds: 5), (_) => _checkControlAllowed());
+  }
+
+  Future<void> _checkControlAllowed() async {
+    var allowed = false;
+    try {
+      final key = _service.accessKey ?? '';
+      final uri = Uri.base.replace(
+        path: '/api/status',
+        queryParameters: key.isEmpty ? null : {'key': key},
+        fragment: '',
+      );
+      final r = await http.get(uri).timeout(const Duration(seconds: 4));
+      final body = jsonDecode(r.body) as Map;
+      allowed = r.statusCode == 200 && body['control'] == true;
+      _readScenes(body);
+      final build = body['build']?.toString();
+      if (build != null && build != '0') {
+        if (_pageBuild == null) {
+          _pageBuild = build;
+        } else if (build != _pageBuild) {
+          reloadPage(); // the PC has a newer page than this tab is running
+        }
+      }
+    } catch (_) {}
+    if (allowed != _controlAllowed) {
+      _controlAllowed = allowed;
+      if (!allowed) _setUnlocked(false);
+      notifyListeners();
+    }
+  }
+
+  void _readScenes(Map body) {
+    final raw = body['scenes'];
+    final list = <({String name, String? setlist})>[];
+    if (raw is List) {
+      for (final e in raw) {
+        if (e is Map) {
+          list.add((
+            name: e['name']?.toString() ?? '',
+            setlist: e['setlist']?.toString(),
+          ));
+        }
+      }
+    }
+    final sc = body['songColors'];
+    final colors = <String, Color>{};
+    if (sc is Map) {
+      sc.forEach((k, v) {
+        if (v is int) colors[k.toString()] = Color(v);
+      });
+    }
+    var colorsChanged = colors.length != _songColors.length;
+    for (final e in colors.entries) {
+      if (_songColors[e.key] != e.value) colorsChanged = true;
+    }
+    if (colorsChanged) {
+      _songColors = colors;
+      notifyListeners();
+    }
+    final a = body['activeScene'];
+    final active = a is int ? a : null;
+    var changed = active != _activeScene || list.length != _scenes.length;
+    for (var i = 0; !changed && i < list.length; i++) {
+      changed = list[i] != _scenes[i];
+    }
+    if (changed) {
+      _scenes = list;
+      _activeScene = active;
+      notifyListeners();
+    }
+  }
+
+  void _setUnlocked(bool unlock) {
+    _controlUnlocked = unlock;
+    _service.controlUnlocked = unlock;
+    _relockTimer?.cancel();
+    _relockTimer = null; // stays unlocked until the user locks it
+  }
+
+  /// Lock/unlock the phone's controls. Unlocking only works when allowed, and
+  /// stays unlocked until it is locked again (or the control switch goes off).
+  void setControlUnlocked(bool unlock) {
+    if (unlock && !_controlAllowed) return;
+    _setUnlocked(unlock);
+    notifyListeners();
+  }
+
+  void _touchControl() {
+    if (_controlUnlocked) _setUnlocked(true); // restarts the idle timer
   }
 
   /// Browser monitor: follow the PC app's setlist (songs and order) instead
@@ -108,7 +252,8 @@ class AbletonProvider extends ChangeNotifier {
         s.currentLocatorName == null &&
         locators.isNotEmpty) {
       _selectedIndex = 0;
-      _service.setActiveSong(locators[0].name);
+      // A phone never picks the active song on its own, only on a tap.
+      if (!_service.readOnly) _service.setActiveSong(locators[0].name);
     }
 
     if (_localLoopEnabled != null && s.loopEnabled == _localLoopEnabled) {
@@ -341,6 +486,18 @@ class AbletonProvider extends ChangeNotifier {
       // monitor server forwards the connection). ?host=…&port=… overrides it.
       // Saved values are ignored so a stale entry can't break a fresh scan.
       final q = Uri.base.queryParameters;
+      // The QR link carries the access key. Remember it on this phone, so
+      // opening the page later without it (home-screen shortcut, bookmark of
+      // the bare address) keeps working. A newer link replaces the old key.
+      var key = q['key'];
+      try {
+        if (key != null && key.isNotEmpty) {
+          await prefs.setString('monitor_access_key', key);
+        } else {
+          key = prefs.getString('monitor_access_key');
+        }
+      } catch (_) {}
+      _service.accessKey = key;
       _host = q['host'] ?? _defaultHost;
       _port = int.tryParse(q['port'] ?? '') ?? _defaultPort;
     } else {
@@ -349,6 +506,7 @@ class AbletonProvider extends ChangeNotifier {
     }
     notifyListeners();
     _service.connect(_host, _port);
+    if (_service.readOnly) _checkControlAllowed();
   }
 
   /// In a browser the app is served by the same PC that runs Ableton, so the
@@ -441,6 +599,8 @@ class AbletonProvider extends ChangeNotifier {
 
   @override
   void dispose() {
+    _statusTimer?.cancel();
+    _relockTimer?.cancel();
     _pendingClearTimer?.cancel();
     _postStopTimer?.cancel();
     _service.dispose();

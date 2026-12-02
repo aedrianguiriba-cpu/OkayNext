@@ -12,11 +12,13 @@ import 'package:setlistmanager/services/monitor_server_io.dart';
 class FakeAbleton {
   late HttpServer server;
   final received = <String>[];
+  final requestPaths = <String>[];
   final rawBytes = <int>[];
 
   Future<void> start(int port) async {
     server = await HttpServer.bind('127.0.0.1', port);
     server.listen((req) async {
+      requestPaths.add(req.uri.toString());
       final ws = await WebSocketTransformer.upgrade(req);
       ws.add(jsonEncode({'type': 'hello', 'from': 'fake-ableton'}));
       ws.listen((m) {
@@ -274,6 +276,398 @@ void main() {
     expect(changes, greaterThanOrEqualTo(6)); // 3 joins + 3 leaves
     print('all gone -> ${m.clients.length} listed; $changes change events');
     await sub.cancel();
+    await m.stop();
+  });
+
+
+  group('phone control', () {
+    const key = 'k3yfor8tests';
+    const controlOk = [
+      'play', 'stop', 'record', 'jump_to_locator', 'set_active_song',
+      'enable_loop', 'disable_loop', 'set_master_volume', 'set_cue_volume',
+    ];
+    const stillBlocked = [
+      'set_setlist', 'set_bpm', 'jump_to_bar', 'mute_track', 'solo_track',
+      'set_track_volume', 'debug', 'set_midi_mappings', 'start_midi_learn',
+      'set_midi_device', 'start_midi_monitor', 'clear_debug_log',
+      'get_midi_mappings', 'get_debug_log', 'get_vol_label',
+    ];
+
+    late MonitorServer m;
+    const port = 18095;
+
+    setUp(() async {
+      m = MonitorServer.custom(
+          port: port, abletonPort: abletonPort, webRoot: Directory('build/web'));
+      m.accessKey = key;
+      expect(await m.start(), isTrue);
+      fake.received.clear();
+      fake.requestPaths.clear();
+    });
+    tearDown(() async => m.stop());
+
+    /// Sends every command in [types] and returns what reached Ableton.
+    Future<List<String>> send(String query, List<String> types,
+        {bool unlock = true}) async {
+      final ws = await WebSocket.connect('ws://127.0.0.1:$port/$query');
+      ws.listen((_) {});
+      if (unlock) ws.add(jsonEncode({'type': 'monitor_unlocked', 'value': true}));
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+      fake.received.clear();
+      for (final t in types) {
+        ws.add(jsonEncode({'type': t, 'name': 'x', 'volume': 0.5}));
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      await ws.close();
+      return List.of(fake.received);
+    }
+
+    test('control OFF: even a phone with the key can only watch', () async {
+      m.controlEnabled = false;
+      expect(await send('?key=$key', [...controlOk, 'get_state']), ['get_state']);
+      print('control off + key      -> only [get_state] reached Ableton');
+    });
+
+    test('control ON + key: exactly the control list passes', () async {
+      m.controlEnabled = true;
+      final got = await send('?key=$key', [...controlOk, ...stillBlocked, 'get_state']);
+      expect(got, [...controlOk, 'get_state']);
+      print('control on + key       -> ${controlOk.length} controls + get_state passed; '
+          '${stillBlocked.length} others blocked');
+    });
+
+    test('control ON but no key / wrong key: still only watching', () async {
+      m.controlEnabled = true;
+      expect(await send('', [...controlOk, 'get_state']), ['get_state']);
+      expect(await send('?key=wrong', [...controlOk, 'get_state']), ['get_state']);
+      expect(await send('?key=${key}x', [...controlOk, 'get_state']), ['get_state']);
+      expect(await send('?key=', [...controlOk, 'get_state']), ['get_state']);
+      expect(await send('?KEY=$key', [...controlOk, 'get_state']), ['get_state']);
+      print('control on, no/wrong key (5 variants) -> only [get_state] reached Ableton');
+    });
+
+    test('switching control off takes effect on an open connection', () async {
+      m.controlEnabled = true;
+      final ws = await WebSocket.connect('ws://127.0.0.1:$port/?key=$key');
+      ws.listen((_) {});
+      ws.add(jsonEncode({'type': 'monitor_unlocked', 'value': true}));
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+      fake.received.clear();
+      ws.add(jsonEncode({'type': 'play'}));
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+      m.controlEnabled = false; // the PC user flips the switch
+      ws.add(jsonEncode({'type': 'stop'}));
+      ws.add(jsonEncode({'type': 'get_state'}));
+      await Future<void>.delayed(const Duration(milliseconds: 400));
+      await ws.close();
+      expect(fake.received, ['play', 'get_state']);
+      print('switch flipped mid-session -> [play] passed, later [stop] blocked');
+    });
+
+    test('the access key is not passed on to Ableton', () async {
+      m.controlEnabled = true;
+      await send('?key=$key', ['get_state']);
+      expect(fake.requestPaths, isNotEmpty);
+      expect(fake.requestPaths.every((p) => p == '/'), isTrue,
+          reason: fake.requestPaths.toString());
+      print('request line Ableton saw: ${fake.requestPaths.first}');
+    });
+
+    test('/api/status tells the page whether it may control', () async {
+      Future<bool> status(String query) async {
+        final c = HttpClient();
+        final r = await (await c.getUrl(
+                Uri.parse('http://127.0.0.1:$port/api/status$query')))
+            .close();
+        final body = jsonDecode(await utf8.decodeStream(r)) as Map;
+        expect(r.headers.value('cache-control'), contains('no-store'));
+        c.close();
+        return body['control'] as bool;
+      }
+
+      m.controlEnabled = false;
+      expect(await status('?key=$key'), isFalse);
+      m.controlEnabled = true;
+      expect(await status('?key=$key'), isTrue);
+      expect(await status(''), isFalse);
+      expect(await status('?key=nope'), isFalse);
+      m.controlEnabled = false;
+      expect(await status('?key=$key'), isFalse);
+      print('/api/status: true only with switch ON and the right key');
+    });
+
+    test('a viewer and a controller side by side', () async {
+      m.controlEnabled = true;
+      final viewer = await WebSocket.connect('ws://127.0.0.1:$port/');
+      final boss = await WebSocket.connect('ws://127.0.0.1:$port/?key=$key');
+      viewer.listen((_) {});
+      boss.listen((_) {});
+      boss.add(jsonEncode({'type': 'monitor_unlocked', 'value': true}));
+      viewer.add(jsonEncode({'type': 'monitor_unlocked', 'value': true})); // claims to be unlocked, but has no code
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+      fake.received.clear();
+      viewer.add(jsonEncode({'type': 'stop'}));
+      boss.add(jsonEncode({'type': 'play'}));
+      await Future<void>.delayed(const Duration(milliseconds: 400));
+      expect(m.clients.where((c) => c.hasKey).length, 1);
+      await viewer.close();
+      await boss.close();
+      expect(fake.received, ['play']);
+      print('viewer sends stop -> dropped; controller sends play -> delivered');
+    });
+
+    group('scenes', () {
+      final picked = <int>[];
+      setUp(() {
+        picked.clear();
+        m.sceneSource = () => {
+              'scenes': [
+                {'name': 'Sunday', 'setlist': 'Main'},
+                {'name': 'Youth', 'setlist': null},
+              ],
+              'active': 0,
+            };
+        m.onActivateScene = (i) async => picked.add(i);
+      });
+
+      Future<void> request(String query, Object index, {bool unlock = true}) async {
+        final ws = await WebSocket.connect('ws://127.0.0.1:$port/$query');
+        ws.listen((_) {});
+        if (unlock) ws.add(jsonEncode({'type': 'monitor_unlocked', 'value': true}));
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+        ws.add(jsonEncode({'type': 'monitor_scene', 'index': index}));
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        await ws.close();
+      }
+
+      test('an unlocked phone with the code switches scene; Ableton never sees it',
+          () async {
+        await request('?key=$key', 1);
+        expect(picked, [1]);
+        expect(fake.received, isNot(contains('monitor_scene')));
+      });
+
+      test('no code, wrong code, or locked phone: ignored', () async {
+        await request('', 1);
+        await request('?key=wrong', 1);
+        await request('?key=$key', 1, unlock: false);
+        // a phone that reported "locked" explicitly
+        final ws = await WebSocket.connect('ws://127.0.0.1:$port/?key=$key');
+        ws.listen((_) {});
+        ws.add(jsonEncode({'type': 'monitor_unlocked', 'value': false}));
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+        ws.add(jsonEncode({'type': 'monitor_scene', 'index': 0}));
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        await ws.close();
+        expect(picked.where((i) => i == 0), isEmpty);
+        // (the unreported-lock phone is the old-page compat case: key only)
+        expect(picked.length <= 1, isTrue);
+      });
+
+      test('a bad index is ignored', () async {
+        await request('?key=$key', 'one');
+        await request('?key=$key', -3);
+        await request('?key=$key', 9999);
+        await request('?key=$key', 1.5);
+        expect(picked, isEmpty);
+      });
+
+      test('/api/status lists the scenes to every phone', () async {
+        final c = HttpClient();
+        final r = await (await c.getUrl(
+                Uri.parse('http://127.0.0.1:$port/api/status')))
+            .close();
+        final body = jsonDecode(await utf8.decodeStream(r)) as Map;
+        c.close();
+        expect(body['control'], isFalse);
+        expect(body['activeScene'], 0);
+        expect((body['scenes'] as List).first,
+            {'name': 'Sunday', 'setlist': 'Main'});
+      });
+    });
+  });
+
+
+  test('control is available by default, no switch needed', () async {
+    final m = MonitorServer.custom(
+        port: 18097, abletonPort: abletonPort, webRoot: Directory('build/web'));
+    expect(m.controlEnabled, isTrue); // fresh server, nothing toggled
+    m.accessKey = 'defaultkey99';
+    expect(await m.start(), isTrue);
+    fake.received.clear();
+
+    final withKey = await WebSocket.connect('ws://127.0.0.1:18097/?key=defaultkey99');
+    final noKey = await WebSocket.connect('ws://127.0.0.1:18097/');
+    withKey.listen((_) {});
+    noKey.listen((_) {});
+    withKey.add(jsonEncode({'type': 'monitor_unlocked', 'value': true}));
+    noKey.add(jsonEncode({'type': 'monitor_unlocked', 'value': true}));
+    await Future<void>.delayed(const Duration(milliseconds: 250));
+    fake.received.clear();
+    withKey.add(jsonEncode({'type': 'play'}));
+    noKey.add(jsonEncode({'type': 'stop'}));
+    await Future<void>.delayed(const Duration(milliseconds: 400));
+    await withKey.close();
+    await noKey.close();
+    expect(fake.received, ['play']); // scanned phone controls; keyless one cannot
+    print('default: scanned phone -> play delivered; keyless phone -> stop dropped');
+    await m.stop();
+  });
+
+
+  test('"New code" revokes control from phones that are already connected', () async {
+    final m = MonitorServer.custom(
+        port: 18099, abletonPort: abletonPort, webRoot: Directory('build/web'));
+    m.accessKey = 'oldkeyoldkey1';
+    expect(await m.start(), isTrue);
+
+    final ws = await WebSocket.connect('ws://127.0.0.1:18099/?key=oldkeyoldkey1');
+    ws.listen((_) {});
+    ws.add(jsonEncode({'type': 'monitor_unlocked', 'value': true}));
+    final viewer = await WebSocket.connect('ws://127.0.0.1:18099/');
+    viewer.listen((_) {});
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    expect(m.clients.where((c) => c.canControl).length, 1); // only the keyed, unlocked phone
+
+    fake.received.clear();
+    ws.add(jsonEncode({'type': 'play'}));
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    expect(fake.received, ['play']);
+
+    await m.resetAccessKey(); // the PC user presses "New code"
+    expect(m.clients.where((c) => c.hasKey), isEmpty,
+        reason: 'the tag must stop saying "can control" at once');
+
+    fake.received.clear();
+    ws.add(jsonEncode({'type': 'stop'}));
+    ws.add(jsonEncode({'type': 'get_state'}));
+    await Future<void>.delayed(const Duration(milliseconds: 400));
+    expect(fake.received, ['get_state'], reason: 'and control must really be gone');
+    print('after New code: stop blocked, get_state still passes; tag cleared');
+
+    // A phone that opens the NEW link gets control again.
+    final fresh = await WebSocket.connect('ws://127.0.0.1:18099/?key=${m.accessKey}');
+    fresh.listen((_) {});
+    fresh.add(jsonEncode({'type': 'monitor_unlocked', 'value': true}));
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    fake.received.clear();
+    fresh.add(jsonEncode({'type': 'play'}));
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    expect(fake.received, ['play']);
+    expect(m.clients.where((c) => c.hasKey).length, 1);
+    await ws.close();
+    await viewer.close();
+    await fresh.close();
+    await m.stop();
+  });
+
+
+  test('a phone that has not unlocked is view-only, everywhere', () async {
+    final m = MonitorServer.custom(
+        port: 18100, abletonPort: abletonPort, webRoot: Directory('build/web'));
+    m.accessKey = 'lockkey12345';
+    expect(await m.start(), isTrue);
+    final changes = <int>[];
+    final sub = m.changes.listen((_) => changes.add(m.clients.where((c) => c.canControl).length));
+
+    final ws = await WebSocket.connect('ws://127.0.0.1:18100/?key=lockkey12345');
+    ws.listen((_) {});
+    ws.add(jsonEncode({'type': 'monitor_unlocked', 'value': false})); // what the page does first: "I am locked"
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+
+    // Holds the code but never unlocked: the PC shows view-only, commands dropped.
+    expect(m.clients.single.hasKey, isTrue);
+    expect(m.clients.single.canControl, isFalse);
+    fake.received.clear();
+    ws.add(jsonEncode({'type': 'play'}));
+    ws.add(jsonEncode({'type': 'get_state'}));
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    expect(fake.received, ['get_state']);
+    print('code but locked      -> view only; play dropped');
+
+    // Unlock: now it can control.
+    ws.add(jsonEncode({'type': 'monitor_unlocked', 'value': true}));
+    await Future<void>.delayed(const Duration(milliseconds: 250));
+    expect(m.clients.single.canControl, isTrue);
+    fake.received.clear();
+    ws.add(jsonEncode({'type': 'play'}));
+    await Future<void>.delayed(const Duration(milliseconds: 250));
+    expect(fake.received, ['play']);
+    print('unlocked             -> can control; play delivered');
+
+    // Lock again (idle auto-lock / user): back to view-only, immediately.
+    ws.add(jsonEncode({'type': 'monitor_unlocked', 'value': false}));
+    await Future<void>.delayed(const Duration(milliseconds: 250));
+    expect(m.clients.single.canControl, isFalse);
+    fake.received.clear();
+    ws.add(jsonEncode({'type': 'stop'}));
+    ws.add(jsonEncode({'type': 'get_state'}));
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    expect(fake.received, ['get_state']);
+    print('locked again         -> view only; stop dropped');
+
+    // The lock messages are the PC's own business: none reached Ableton.
+    expect(fake.received.contains('monitor_unlocked'), isFalse);
+    expect(changes, containsAllInOrder([0, 1, 0]));
+    print('tag history: $changes');
+
+    await ws.close();
+    await sub.cancel();
+    await m.stop();
+  });
+
+  test('reconnecting phone: its first message decides; an old page still works', () async {
+    final m = MonitorServer.custom(
+        port: 18101, abletonPort: abletonPort, webRoot: Directory('build/web'));
+    m.accessKey = 'startlocked99';
+    expect(await m.start(), isTrue);
+
+    // 1) a current page unlocks...
+    final a = await WebSocket.connect('ws://127.0.0.1:18101/?key=startlocked99');
+    a.listen((_) {});
+    a.add(jsonEncode({'type': 'monitor_unlocked', 'value': true}));
+    await Future<void>.delayed(const Duration(milliseconds: 250));
+    expect(m.clients.single.canControl, isTrue);
+    await a.close();
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+
+    // 2) ...reconnects (Wi-Fi blip) and reports "locked" first, as it always does:
+    //    nothing carries over from the old connection.
+    final b = await WebSocket.connect('ws://127.0.0.1:18101/?key=startlocked99');
+    b.listen((_) {});
+    b.add(jsonEncode({'type': 'monitor_unlocked', 'value': false}));
+    await Future<void>.delayed(const Duration(milliseconds: 250));
+    expect(m.clients.single.canControl, isFalse);
+    fake.received.clear();
+    b.add(jsonEncode({'type': 'play'}));
+    await Future<void>.delayed(const Duration(milliseconds: 250));
+    expect(fake.received, isEmpty);
+    print('reconnect, reports locked -> view only; play dropped');
+    await b.close();
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+
+    // 3) an OLD page never reports. It holds the code, so it keeps working
+    //    (its own screen does the locking) and the PC says it needs a reload.
+    final old = await WebSocket.connect('ws://127.0.0.1:18101/?key=startlocked99');
+    old.listen((_) {});
+    await Future<void>.delayed(const Duration(milliseconds: 250));
+    final c = m.clients.single;
+    expect(c.reportedLock, isFalse);
+    expect(c.needsReload(), isFalse, reason: 'not yet: give it a few seconds');
+    expect(c.needsReload(DateTime.now().add(const Duration(seconds: 9))), isTrue);
+    fake.received.clear();
+    old.add(jsonEncode({'type': 'play'}));
+    await Future<void>.delayed(const Duration(milliseconds: 250));
+    expect(fake.received, ['play']);
+    print('old page (never reports) -> keeps working; flagged "reload the phone page"');
+    await old.close();
+
+    // A keyless viewer is never flagged: it has nothing to reload for.
+    final viewer = await WebSocket.connect('ws://127.0.0.1:18101/');
+    viewer.listen((_) {});
+    await Future<void>.delayed(const Duration(milliseconds: 250));
+    expect(m.clients.single.needsReload(DateTime.now().add(const Duration(minutes: 5))), isFalse);
+    await viewer.close();
     await m.stop();
   });
 

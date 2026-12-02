@@ -8,12 +8,36 @@ class MonitorClient {
   /// True when it connected from this same PC (e.g. a browser tab here).
   final bool isThisPc;
 
+  /// True while this device holds the CURRENT access key (it opened the page
+  /// from the QR code). Updated by the server when the key is replaced.
+  bool hasKey;
+
+  /// True while the phone reports its controls are unlocked.
+  bool unlocked = false;
+
+  /// True once the phone page has reported its lock state at least once. An
+  /// older page (opened before this feature) never does.
+  bool reportedLock = false;
+
+  /// A phone with the code that has stayed connected for a few seconds without
+  /// ever reporting its lock state is running an old page: the PC can't tell
+  /// whether it is unlocked, and it needs reloading.
+  bool needsReload([DateTime? now]) =>
+      hasKey &&
+      !reportedLock &&
+      (now ?? DateTime.now()).difference(since) > const Duration(seconds: 8);
+
+  /// What the PC shows: it can control only if it holds the code AND has
+  /// unlocked its controls; otherwise it is view-only.
+  bool get canControl => hasKey && unlocked;
+
   MonitorClient({
     required this.id,
     required this.ip,
     required this.userAgent,
     required this.since,
     required this.isThisPc,
+    this.hasKey = false,
   });
 
   String get device => describeDevice(userAgent, isThisPc: isThisPc);

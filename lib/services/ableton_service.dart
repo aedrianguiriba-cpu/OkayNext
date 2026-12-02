@@ -2,6 +2,7 @@
 import 'dart:convert';
 import 'package:web_socket_channel/web_socket_channel.dart';
 import '../models/ableton_state.dart';
+import 'monitor_protocol.dart';
 
 /// WebSocket client for the OkayNext MIDI Remote Script running inside
 /// Ableton Live. Auto-reconnects every 5 s when disconnected.
@@ -11,6 +12,30 @@ class AbletonService {
   /// the setlist is dropped before it reaches the socket.
   final bool readOnly;
   AbletonService({this.readOnly = false});
+
+  /// Phone page only: the secret from the QR link (lets the PC app know this
+  /// phone may control, if the PC's switch is on).
+  String? accessKey;
+
+  /// Phone page only: the user has unlocked the controls. Even then, only the
+  /// short list in [kMonitorControlTypes] is ever sent.
+  bool _controlUnlocked = false;
+  bool get controlUnlocked => _controlUnlocked;
+  set controlUnlocked(bool v) {
+    if (v == _controlUnlocked) return;
+    _controlUnlocked = v;
+    _sendLockStatus();
+  }
+
+  /// Tells the PC app whether this phone's controls are unlocked (it shows
+  /// "can control" / "view only" and only accepts commands while unlocked).
+  void _sendLockStatus() {
+    if (readOnly) _send({'type': kMonitorLockType, 'value': _controlUnlocked});
+  }
+
+  /// Called whenever a control command is actually sent (restarts the idle
+  /// auto-lock).
+  void Function()? onControlSent;
 
   WebSocketChannel? _channel;
   StreamSubscription? _sub;
@@ -59,7 +84,10 @@ class AbletonService {
     ));
 
     try {
-      final uri = Uri.parse('ws://$host:$port');
+      final key = accessKey;
+      final uri = Uri.parse('ws://$host:$port/').replace(
+        queryParameters: (key == null || key.isEmpty) ? null : {'key': key},
+      );
       _channel = WebSocketChannel.connect(uri);
 
       // A blocked port (firewall) never answers; don't sit on "connecting".
@@ -74,7 +102,9 @@ class AbletonService {
       _emit(_state.copyWith(connectionStatus: ConnectionStatus.connected));
       _pingTimer = Timer.periodic(const Duration(seconds: 5), (_) {
         _send({'type': 'ping'});
+        _sendLockStatus(); // repeated, so the PC always has the current state
       });
+      _sendLockStatus(); // a fresh connection starts "locked" on the PC side
       _syncTimer = Timer.periodic(const Duration(seconds: 3), (_) {
         _send({'type': 'get_state'});
         _send({'type': 'get_tracks'});
@@ -230,9 +260,13 @@ class AbletonService {
 
   void _send(Map<String, dynamic> msg) {
     if (readOnly) {
-      // Only pure queries may pass.
+      // A phone sends queries; and, only while unlocked, the short control list.
       final type = msg['type'] as String? ?? '';
-      if (type != 'ping' && !type.startsWith('get_')) return;
+      if (controlUnlocked && kMonitorControlTypes.contains(type)) {
+        onControlSent?.call();
+      } else if (type != kMonitorLockType && !kMonitorViewTypes.contains(type)) {
+        return;
+      }
     }
     try { _channel?.sink.add(jsonEncode(msg)); } catch (_) {}
   }
@@ -263,6 +297,9 @@ class AbletonService {
   void setTrackVolume(int index, double volume) =>
       _send({'type': 'set_track_volume', 'index': index, 'volume': volume});
   void soloTrack(int index) => _send({'type': 'solo_track', 'index': index});
+  /// Phone: ask the PC app to switch to scene [index].
+  void selectScene(int index) =>
+      _send({'type': kMonitorSceneType, 'index': index});
   void setMasterVolume(double volume) =>
       _send({'type': 'set_master_volume', 'volume': volume});
   void setCueVolume(double volume) =>

@@ -200,14 +200,23 @@ After installing: restart Ableton, then Preferences > Link, Tempo & MIDI > Contr
 
 ## Phone monitor (browser)
 
-A read-only view of what Ableton is doing, for a phone or tablet browser. It is built into the
-app: no Python and no batch files.
+A live view of Ableton for a phone or tablet browser, built into the app (no Python, no batch files).
 
 1. Start OkayNext on the PC and click the QR-code button in the top bar.
 2. Scan the code with the phone's camera (same Wi-Fi as the PC).
 
-The server inside the app forwards the phone to Ableton on one port (8090) and passes on only
-read requests, so the phone can look but never change anything. Switch it off in the same
-window. When running from source, build the page first: `flutter build web --no-web-resources-cdn`.
-If the phone can't open the page, run `setup_firewall.bat` once as Administrator (the installer
-does the equivalent for you).
+Phones that scan the code can both **watch and control** Ableton. Details:
+
+- Only phones that opened the page from the QR code can control; the code carries a secret key.
+  The phone remembers it, so a home-screen shortcut keeps working.
+  Someone who just finds the PC's address on the network can still only watch.
+  "New code" (in the same window) replaces the key and cuts off every link handed out before.
+- On the phone, tap the lock at the top to unlock the controls. They stay unlocked until you tap the
+  lock again, and lock instantly if the access code is changed.
+- A phone can send only: play, stop, record, change song, loop, and the Master/Cue faders.
+  Setlist changes, MIDI mappings, mute/solo, tempo and everything else stay blocked.
+
+The server inside the app forwards the phone to Ableton on one port (8090) and checks every message,
+so these limits are enforced on the PC, not just in the phone page. When running from source, build
+the page first: `flutter build web --no-web-resources-cdn`. If the phone can't open the page, run
+`setup_firewall.bat` once as Administrator (the installer does the equivalent for you).

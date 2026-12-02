@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
+import '../widgets/app_bar_btn.dart';
 import '../models/ableton_state.dart';
 import '../providers/ableton_provider.dart';
 import '../providers/key_bindings_provider.dart';
@@ -72,11 +73,9 @@ class _SettingsScreenState extends State<SettingsScreen>
     final col = context.col;
 
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('Settings'),
-        actions: [
-          const Padding(padding: EdgeInsets.only(right: 16), child: ConnectionIndicator()),
-        ],
+      appBar: SubPageBar(
+        title: 'Settings',
+        actions: const [ConnectionIndicator()],
         bottom: TabBar(
           controller: _tabs,
           indicatorColor: AppTheme.accent,
@@ -225,18 +224,20 @@ class _SettingsScreenState extends State<SettingsScreen>
           children: [
             _Step(
               number: '1',
-              title: 'Copy the MIDI Remote Script',
-              body: 'Copy the OkNext folder from ableton_remote_script/ '
-                  'into Ableton\'s User Remote Scripts folder:\n\n'
-                  'Windows: %APPDATA%\\Ableton\\Live x.x.x\\Preferences\\User Remote Scripts\\\n'
-                  'macOS: ~/Library/Preferences/Ableton/Live x.x.x/User Remote Scripts/',
+              title: 'The MIDI Remote Script',
+              body: 'The installer copies it for you, to the Remote Scripts '
+                  'folder in your Ableton User Library. Then restart Ableton.\n\n'
+                  'Only if you skipped that, or run from source: copy the '
+                  'OkayNext folder from ableton_remote_script/ into\n'
+                  'Windows: Documents\\Ableton\\User Library\\Remote Scripts\\\n'
+                  'macOS: ~/Music/Ableton/User Library/Remote Scripts/',
             ),
             const SizedBox(height: 12),
             _Step(
               number: '2',
               title: 'Select it in Ableton',
               body: 'Ableton → Preferences → Link / Tempo / MIDI\n'
-                  'Under Control Surface, pick OkNext.\n'
+                  'Under Control Surface, pick OkayNext.\n'
                   'Input and Output can be left as "None".',
             ),
             const SizedBox(height: 12),
@@ -336,8 +337,8 @@ class _SettingsScreenState extends State<SettingsScreen>
           title: 'About',
           icon: Icons.info_outline_rounded,
           children: [
-            _InfoRow('App', 'OkNext'),
-            _InfoRow('Version', '1.0.0'),
+            _InfoRow('App', 'OkayNext'),
+            _InfoRow('Version', '1.1.0'),
             _InfoRow('Protocol', 'WebSocket JSON'),
             _InfoRow('Locators', '${state.locators.length} found'),
           ],

@@ -11,6 +11,7 @@ import '../services/monitor_server.dart';
 import '../widgets/phone_monitor_dialog.dart';
 import '../widgets/scene_chips.dart';
 import '../widgets/setlist_selector.dart';
+import '../widgets/app_bar_btn.dart';
 import '../widgets/tap_scale.dart';
 import '../widgets/transport_controls.dart';
 import 'performance_screen.dart';
@@ -31,10 +32,42 @@ class _HomeScreenState extends State<HomeScreen> {
   void initState() {
     super.initState();
     _focusNode = FocusNode(debugLabel: 'HomeScreen');
+    WidgetsBinding.instance.addPostFrameCallback((_) => _connectPhoneScenes());
+  }
+
+  /// Lets phones (via the monitor server) see the scenes and switch between
+  /// them, exactly as if they were tapped here.
+  void _connectPhoneScenes() {
+    if (!mounted) return;
+    final groups = context.read<LocatorGroupsProvider>();
+    final ableton = context.read<AbletonProvider>();
+    final server = MonitorServer.instance;
+    server.sceneSource = () => {
+          'scenes': [
+            for (var i = 0; i < groups.scenes.length; i++)
+              {
+                'name': groups.scenes[i].name,
+                'setlist': groups.setlistForScene(i)?.name,
+              },
+          ],
+          'active': groups.activeSceneIndex,
+          // folder colors of the songs, so the phone matches this screen
+          'colors': {
+            for (final l in ableton.state.locators)
+              if (groups.folderShadeFor(l.name) != null)
+                l.name: groups.folderShadeFor(l.name)!.toARGB32(),
+          },
+        };
+    server.onActivateScene = (i) async {
+      if (i < 0 || i >= groups.scenes.length || groups.isSceneActive(i)) return;
+      if (await groups.activateScene(i)) ableton.selectStartOfSetlist();
+    };
   }
 
   @override
   void dispose() {
+    MonitorServer.instance.sceneSource = null;
+    MonitorServer.instance.onActivateScene = null;
     _focusNode.dispose();
     super.dispose();
   }
@@ -476,6 +509,7 @@ class _GroupSlotWidget extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final children = group.locatorNames;
+    final folderColor = AppTheme.groupColor(group.colorIndex);
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -484,10 +518,22 @@ class _GroupSlotWidget extends StatelessWidget {
           group: group,
           groups: groups,
           slotIndex: slotIndex,
+          color: folderColor,
           onShowNameDialog: onShowNameDialog,
         ),
         if (!group.collapsed)
-          ReorderableListView.builder(
+          // A rail in the folder's color ties its songs to the header.
+          Container(
+            margin: const EdgeInsets.only(left: 18),
+            decoration: BoxDecoration(
+              border: Border(
+                left: BorderSide(
+                  color: folderColor.withValues(alpha: 0.5),
+                  width: 2.5,
+                ),
+              ),
+            ),
+            child: ReorderableListView.builder(
             shrinkWrap: true,
             physics: const NeverScrollableScrollPhysics(),
             buildDefaultDragHandles: false,
@@ -523,6 +569,7 @@ class _GroupSlotWidget extends StatelessWidget {
                     isPlaying: isPlaying,
                     bpm: bpm,
                     inGroup: true,
+                    tint: AppTheme.groupShade(folderColor, idx, children.length),
                     selecting: selecting,
                     selected: selected,
                     ableton: ableton,
@@ -545,6 +592,7 @@ class _GroupSlotWidget extends StatelessWidget {
                 ],
               );
             },
+          ),
           ),
       ],
     );
@@ -782,6 +830,9 @@ class _LocatorRow extends StatelessWidget {
   final bool isPlaying;
   final double bpm;
   final bool inGroup;
+
+  /// Folder-derived color for songs inside a folder (null = by position).
+  final Color? tint;
   final bool selecting;
   final Set<String> selected;
   final AbletonProvider ableton;
@@ -797,6 +848,7 @@ class _LocatorRow extends StatelessWidget {
     required this.isPlaying,
     required this.bpm,
     required this.inGroup,
+    this.tint,
     required this.selecting,
     required this.selected,
     required this.ableton,
@@ -978,6 +1030,7 @@ class _LocatorRow extends StatelessWidget {
                 bpm: bpm,
                 dimmed: selecting && !isChecked,
                 timeSig: timeSig,
+                colorOverride: tint,
               ),
               if (selecting)
                 Positioned(
@@ -1021,14 +1074,63 @@ class _GroupHeader extends StatelessWidget {
   final LocatorGroup group;
   final LocatorGroupsProvider groups;
   final int slotIndex;
+  final Color color;
   final Future<String?> Function(String, {String initial}) onShowNameDialog;
 
   const _GroupHeader({
     required this.group,
     required this.groups,
     required this.slotIndex,
+    required this.color,
     required this.onShowNameDialog,
   });
+
+  Future<void> _pickColor(BuildContext context) async {
+    final current = (group.colorIndex ?? 0) % AppTheme.songColors.length;
+    final picked = await showDialog<int>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: ctx.col.surface,
+        title: Text('Folder color',
+            style: TextStyle(color: ctx.col.textPrimary, fontSize: 16)),
+        content: Wrap(
+          spacing: 12,
+          runSpacing: 12,
+          children: [
+            for (var i = 0; i < AppTheme.songColors.length; i++)
+              GestureDetector(
+                onTap: () => Navigator.pop(ctx, i),
+                child: Container(
+                  width: 40,
+                  height: 40,
+                  decoration: BoxDecoration(
+                    color: AppTheme.songColors[i],
+                    shape: BoxShape.circle,
+                    border: Border.all(
+                      color: i == current
+                          ? ctx.col.textPrimary
+                          : Colors.transparent,
+                      width: 3,
+                    ),
+                  ),
+                  child: i == current
+                      ? const Icon(Icons.check_rounded,
+                          size: 20, color: Colors.white)
+                      : null,
+                ),
+              ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: Text('Cancel', style: TextStyle(color: ctx.col.textSecondary)),
+          ),
+        ],
+      ),
+    );
+    if (picked != null) await groups.setGroupColor(group.name, picked);
+  }
 
   void _showMenu(BuildContext context) async {
     // Determine if all locators in the group share the same time sig
@@ -1060,6 +1162,13 @@ class _GroupHeader extends StatelessWidget {
           ),
           _SheetDivider(),
           _SheetAction(
+            icon: Icons.palette_outlined,
+            label: 'Change color',
+            iconColor: color,
+            onTap: () => Navigator.pop(ctx, 'color'),
+          ),
+          _SheetDivider(),
+          _SheetAction(
             icon: Icons.drive_file_rename_outline_rounded,
             label: 'Rename group',
             onTap: () => Navigator.pop(ctx, 'rename'),
@@ -1082,6 +1191,8 @@ class _GroupHeader extends StatelessWidget {
         locatorNames: group.locatorNames,
         currentSig: groupSig,
       );
+    } else if (action == 'color') {
+      await _pickColor(context);
     } else if (action == 'rename') {
       final newName =
           await onShowNameDialog('Rename group', initial: group.name);
@@ -1105,10 +1216,10 @@ class _GroupHeader extends StatelessWidget {
           height: 56,
           margin: const EdgeInsets.fromLTRB(12, 8, 12, 2),
           decoration: BoxDecoration(
-            color: AppTheme.accent.withValues(alpha: 0.07),
+            color: color.withValues(alpha: 0.07),
             borderRadius: BorderRadius.circular(14),
             border: Border.all(
-              color: AppTheme.accent.withValues(alpha: 0.30),
+              color: color.withValues(alpha: 0.30),
             ),
           ),
           child: ClipRRect(
@@ -1120,17 +1231,17 @@ class _GroupHeader extends StatelessWidget {
                 Container(
                   width: panelW,
                   decoration: BoxDecoration(
-                    color: AppTheme.accent.withValues(alpha: 0.12),
+                    color: color.withValues(alpha: 0.12),
                     border: Border(
                       right: BorderSide(
-                        color: AppTheme.accent.withValues(alpha: 0.22),
+                        color: color.withValues(alpha: 0.22),
                       ),
                     ),
                   ),
                   child: Center(
                     child: Icon(
                       Icons.folder_rounded,
-                      color: AppTheme.accent.withValues(alpha: 0.85),
+                      color: color.withValues(alpha: 0.85),
                       size: 20,
                     ),
                   ),
@@ -1143,8 +1254,8 @@ class _GroupHeader extends StatelessWidget {
                       alignment: Alignment.centerLeft,
                       child: Text(
                         group.name,
-                        style: const TextStyle(
-                          color: AppTheme.accent,
+                        style: TextStyle(
+                          color: color,
                           fontSize: 15,
                           fontWeight: FontWeight.w700,
                           letterSpacing: -0.1,
@@ -1162,13 +1273,13 @@ class _GroupHeader extends StatelessWidget {
                       padding: const EdgeInsets.symmetric(
                           horizontal: 8, vertical: 3),
                       decoration: BoxDecoration(
-                        color: AppTheme.accent.withValues(alpha: 0.12),
+                        color: color.withValues(alpha: 0.12),
                         borderRadius: BorderRadius.circular(8),
                       ),
                       child: Text(
                         '${group.locatorNames.length}',
                         style: TextStyle(
-                          color: AppTheme.accent.withValues(alpha: 0.75),
+                          color: color.withValues(alpha: 0.75),
                           fontSize: 11,
                           fontWeight: FontWeight.w700,
                           fontFeatures: const [FontFeature.tabularFigures()],
@@ -1187,7 +1298,7 @@ class _GroupHeader extends StatelessWidget {
                       curve: Curves.easeOut,
                       child: Icon(
                         Icons.expand_more_rounded,
-                        color: AppTheme.accent.withValues(alpha: 0.6),
+                        color: color.withValues(alpha: 0.6),
                         size: 20,
                       ),
                     ),
@@ -1201,7 +1312,7 @@ class _GroupHeader extends StatelessWidget {
                       index: slotIndex,
                       child: Icon(Icons.drag_indicator_rounded,
                           size: 18,
-                          color: AppTheme.accent.withValues(alpha: 0.35)),
+                          color: color.withValues(alpha: 0.35)),
                     ),
                   ),
                 ),
@@ -1309,6 +1420,7 @@ class _LocatorTile extends StatefulWidget {
   final double bpm;
   final bool dimmed;
   final (int, int)? timeSig;
+  final Color? colorOverride;
 
   const _LocatorTile({
     required this.locator,
@@ -1321,6 +1433,7 @@ class _LocatorTile extends StatefulWidget {
     required this.bpm,
     this.dimmed = false,
     this.timeSig,
+    this.colorOverride,
   });
 
   @override
@@ -1332,7 +1445,8 @@ class _LocatorTileState extends State<_LocatorTile>
   late AnimationController _anim;
 
   static const List<Color> _palette = AppTheme.songColors;
-  Color get _color => _palette[widget.index % _palette.length];
+  Color get _color =>
+      widget.colorOverride ?? _palette[widget.index % _palette.length];
 
   double _span() {
     final next = widget.nextPosition;
@@ -1428,10 +1542,26 @@ class _LocatorTileState extends State<_LocatorTile>
     );
   }
 
+  /// Same color, moved to a lightness that stays readable on the background:
+  /// at most 0.42 on a light theme, at least 0.62 on a dark one.
+  static Color _legible(Color c, Brightness mode) {
+    final hsl = HSLColor.fromColor(c);
+    final l = mode == Brightness.light
+        ? hsl.lightness.clamp(0.0, 0.42)
+        : hsl.lightness.clamp(0.62, 1.0);
+    return hsl.withLightness(l).toColor();
+  }
+
   Widget _buildTile(BuildContext context, Color badgeColor, bool showBar,
       double prog, String elapsed, String remaining) {
     final col = context.col;
     const panelW = 52.0;
+    // A song inside a folder is tinted in its shade of the folder's color.
+    final inFolder = widget.colorOverride != null && !widget.isSelected;
+    // The light end of a folder's ramp is a fine tint but too pale for text:
+    // draw numbers/tags in the same color at a readable depth.
+    final labelColor =
+        inFolder ? _legible(badgeColor, Theme.of(context).brightness) : badgeColor;
 
     return AnimatedOpacity(
       opacity: widget.dimmed ? 0.4 : 1.0,
@@ -1443,11 +1573,15 @@ class _LocatorTileState extends State<_LocatorTile>
         decoration: BoxDecoration(
           color: widget.isSelected
               ? AppTheme.accent.withValues(alpha: 0.06)
+              : inFolder
+              ? Color.alphaBlend(_color.withValues(alpha: 0.10), col.surface)
               : col.surface,
           borderRadius: BorderRadius.circular(14),
           border: Border.all(
             color: widget.isSelected
                 ? AppTheme.accent.withValues(alpha: 0.5)
+                : inFolder
+                ? _color.withValues(alpha: 0.45)
                 : col.border,
             width: widget.isSelected ? 1.5 : 1,
           ),
@@ -1463,12 +1597,20 @@ class _LocatorTileState extends State<_LocatorTile>
                 child: AnimatedContainer(
                   duration: const Duration(milliseconds: 200),
                   decoration: BoxDecoration(
-                    color: badgeColor
-                        .withValues(alpha: widget.isSelected ? 0.15 : 0.08),
+                    color: badgeColor.withValues(
+                        alpha: widget.isSelected
+                            ? 0.15
+                            : inFolder
+                            ? 0.22
+                            : 0.08),
                     border: Border(
                       right: BorderSide(
                         color: badgeColor.withValues(
-                            alpha: widget.isSelected ? 0.28 : 0.15),
+                            alpha: widget.isSelected
+                                ? 0.28
+                                : inFolder
+                                ? 0.40
+                                : 0.15),
                       ),
                     ),
                   ),
@@ -1476,7 +1618,7 @@ class _LocatorTileState extends State<_LocatorTile>
                     child: Text(
                       (widget.index + 1).toString().padLeft(2, '0'),
                       style: TextStyle(
-                        color: badgeColor,
+                        color: labelColor,
                         fontSize: 17,
                         fontWeight: FontWeight.w900,
                         fontFeatures: const [FontFeature.tabularFigures()],
@@ -1552,7 +1694,7 @@ class _LocatorTileState extends State<_LocatorTile>
                             child: Text(
                               '${widget.timeSig!.$1}/${widget.timeSig!.$2}',
                               style: TextStyle(
-                                color: badgeColor.withValues(alpha: 0.85),
+                                color: labelColor.withValues(alpha: 0.9),
                                 fontSize: 10,
                                 fontWeight: FontWeight.w700,
                                 fontFeatures: const [
@@ -1919,9 +2061,10 @@ class _HomeAppBar extends StatelessWidget implements PreferredSizeWidget {
                                   if (connected) ...[
                                     _Labeled(
                                       caption: null,
-                                      child: _AppBarBtn(
+                                      child: AppBarBtn(
                                         icon: Icons.grid_view_rounded,
                                         label: compact ? null : 'Scenes',
+                                        tint: const Color(0xFF8B5CF6),
                                         tooltip: 'Scenes',
                                         onTap: () => _openScenes(context),
                                       ),
@@ -1931,7 +2074,7 @@ class _HomeAppBar extends StatelessWidget implements PreferredSizeWidget {
                                   if (onPerformance != null) ...[
                                     _Labeled(
                                       caption: null,
-                                      child: _AppBarBtn(
+                                      child: AppBarBtn(
                                         icon: Icons.fullscreen_rounded,
                                         label: compact ? null : 'Perform',
                                         tooltip: 'Performance mode',
@@ -1948,8 +2091,9 @@ class _HomeAppBar extends StatelessWidget implements PreferredSizeWidget {
                                   const SizedBox(width: 8),
                                   _Labeled(
                                     caption: null,
-                                    child: _AppBarBtn(
+                                    child: AppBarBtn(
                                       icon: Icons.settings_outlined,
+                                      spinOnHover: true,
                                       tooltip: 'Settings',
                                       onTap: onSettings!,
                                     ),
@@ -2061,8 +2205,9 @@ class _PhoneMonitorButtonState extends State<_PhoneMonitorButton> {
     return Stack(
       clipBehavior: Clip.none,
       children: [
-        _AppBarBtn(
+        AppBarBtn(
           icon: Icons.qr_code_2_rounded,
+          tint: const Color(0xFF0EA5E9),
           tooltip: n == 0
               ? 'Phone monitor (QR code)'
               : 'Phone monitor: $n device$plural connected',
@@ -2146,67 +2291,6 @@ class _AppBarConnPill extends StatelessWidget {
             ),
           ),
         ],
-      ),
-    );
-  }
-}
-
-/// Action button. With a [label] it shows icon + text; without, icon only.
-/// [primary] gives it a filled accent look for the main call to action.
-class _AppBarBtn extends StatelessWidget {
-  final IconData icon;
-  final String? label;
-  final String tooltip;
-  final bool primary;
-  final VoidCallback onTap;
-  const _AppBarBtn({
-    required this.icon,
-    required this.onTap,
-    required this.tooltip,
-    this.label,
-    this.primary = false,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final col = context.col;
-    final fg = primary ? Colors.black : col.textSecondary;
-
-    return Tooltip(
-      message: tooltip,
-      child: TapScale(
-        onTap: onTap,
-        pressedScale: 0.92,
-        child: Container(
-          height: 34,
-          constraints: const BoxConstraints(minWidth: 34),
-          padding: EdgeInsets.symmetric(horizontal: label == null ? 0 : 12),
-          decoration: BoxDecoration(
-            color: primary ? AppTheme.accent : col.surfaceElevated,
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(
-              color: primary ? AppTheme.accent : col.border,
-            ),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Icon(icon, size: 17, color: fg),
-              if (label != null) ...[
-                const SizedBox(width: 6),
-                Text(
-                  label!,
-                  style: TextStyle(
-                    color: fg,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-              ],
-            ],
-          ),
-        ),
       ),
     );
   }

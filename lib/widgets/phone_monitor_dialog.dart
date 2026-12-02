@@ -42,8 +42,18 @@ class _PhoneMonitorDialogState extends State<PhoneMonitorDialog> {
   Timer? _poll;
   Timer? _noticeTimer;
 
+  /// Shown on screen (short, no secret).
   String? get _url =>
       _addr == null ? null : 'http://${_addr!.ip}:$kMonitorPort';
+
+  /// What the QR code and "Copy link" hold: the same address plus the access
+  /// key, which is what lets a phone control (when control is switched on).
+  String? get _linkUrl {
+    final u = _url;
+    if (u == null) return null;
+    final k = _server.accessKey;
+    return k.isEmpty ? u : '$u/?key=$k';
+  }
 
   @override
   void initState() {
@@ -106,118 +116,139 @@ class _PhoneMonitorDialogState extends State<PhoneMonitorDialog> {
     });
   }
 
+  /// QR code, address and which network it is on.
+  Widget _qrBlock(AppColors col, String url, String link) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.center,
+      children: [
+        // QR codes need a light background to scan reliably. The animated
+        // outline sits outside the white card, never over the code.
+        _RotatingOutline(
+          child: Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(14),
+            ),
+            child: QrImageView(
+              key: ValueKey(link),
+              data: link,
+              size: 200,
+              backgroundColor: Colors.white,
+              eyeStyle: const QrEyeStyle(
+                eyeShape: QrEyeShape.square,
+                color: Colors.black,
+              ),
+              dataModuleStyle: const QrDataModuleStyle(
+                dataModuleShape: QrDataModuleShape.square,
+                color: Colors.black,
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(height: 12),
+        SelectableText(
+          url,
+          textAlign: TextAlign.center,
+          style: TextStyle(
+            color: col.textPrimary,
+            fontSize: 15,
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+        const SizedBox(height: 4),
+        Text(
+          'via ${_addr!.interfaceName}',
+          textAlign: TextAlign.center,
+          style: TextStyle(color: col.textMuted, fontSize: 12),
+        ),
+        if (_addressChanged) ...[
+          const SizedBox(height: 10),
+          const Text(
+            'Network changed. The link and code were updated.',
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              color: AppTheme.accent,
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  /// Monitor status, connected devices and the how-to note.
+  Widget _infoBlock(AppColors col, {required bool wide}) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _ServerStatus(server: _server),
+        const SizedBox(height: 12),
+        _DevicesList(clients: _server.clients),
+        const SizedBox(height: 10),
+        Text(
+          'Phone and PC must be on the same Wi-Fi. Scan with the phone '
+          'camera. Any number of phones can watch and control at once.',
+          textAlign: wide ? TextAlign.start : TextAlign.center,
+          style: TextStyle(color: col.textMuted, fontSize: 11, height: 1.4),
+        ),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final col = context.col;
     final url = _url;
+    final link = _linkUrl;
+    // Landscape layout needs room; below this it falls back to stacked.
+    final wide = MediaQuery.sizeOf(context).width >= 760;
 
     return AlertDialog(
       backgroundColor: col.surface,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-      title: Row(
-        children: [
-          const Icon(Icons.qr_code_2_rounded, color: AppTheme.accent),
-          const SizedBox(width: 10),
-          Text(
-            'Phone monitor',
-            style: TextStyle(color: col.textPrimary, fontSize: 17),
-          ),
-        ],
-      ),
+      contentPadding: const EdgeInsets.fromLTRB(28, 28, 28, 8),
       content: SizedBox(
-        width: 320,
-        // Scrolls on short windows (QR + several devices is tall). Done here
-        // rather than with AlertDialog(scrollable: true), which breaks the
-        // layout of this content and leaves the dialog blank.
+        width: wide ? 660 : 320,
+        // Scrolls on short windows. Done here rather than with
+        // AlertDialog(scrollable: true), which breaks the layout of this
+        // content and leaves the dialog blank.
         child: SingleChildScrollView(
           child: _loading
               ? const SizedBox(
                   height: 200,
                   child: Center(child: CircularProgressIndicator()),
                 )
+              : url == null
+              ? Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 24),
+                  child: Text(
+                    "Couldn't find this PC's network address. Connect to "
+                    'Wi-Fi or Ethernet and try again.',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(color: col.textSecondary),
+                  ),
+                )
+              : wide
+              // Landscape: QR code on the left, everything else beside it.
+              ? Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    SizedBox(width: 250, child: _qrBlock(col, url, link!)),
+                    const SizedBox(width: 28),
+                    Expanded(child: _infoBlock(col, wide: true)),
+                  ],
+                )
+              // Narrow window: stacked, as before.
               : Column(
-                  mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    if (url == null)
-                      Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 24),
-                        child: Text(
-                          "Couldn't find this PC's network address. Connect to "
-                          'Wi-Fi or Ethernet and try again.',
-                          textAlign: TextAlign.center,
-                          style: TextStyle(color: col.textSecondary),
-                        ),
-                      )
-                    else ...[
-                      Center(
-                        // QR codes need a light background to scan reliably.
-                        child: Container(
-                          padding: const EdgeInsets.all(12),
-                          decoration: BoxDecoration(
-                            color: Colors.white,
-                            borderRadius: BorderRadius.circular(14),
-                          ),
-                          child: QrImageView(
-                            key: ValueKey(url),
-                            data: url,
-                            size: 200,
-                            backgroundColor: Colors.white,
-                            eyeStyle: const QrEyeStyle(
-                              eyeShape: QrEyeShape.square,
-                              color: Colors.black,
-                            ),
-                            dataModuleStyle: const QrDataModuleStyle(
-                              dataModuleShape: QrDataModuleShape.square,
-                              color: Colors.black,
-                            ),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(height: 12),
-                      SelectableText(
-                        url,
-                        textAlign: TextAlign.center,
-                        style: TextStyle(
-                          color: col.textPrimary,
-                          fontSize: 15,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                      const SizedBox(height: 4),
-                      Text(
-                        'via ${_addr!.interfaceName}',
-                        textAlign: TextAlign.center,
-                        style: TextStyle(color: col.textMuted, fontSize: 12),
-                      ),
-                      if (_addressChanged) ...[
-                        const SizedBox(height: 10),
-                        Text(
-                          'Network changed. The link and code were updated.',
-                          textAlign: TextAlign.center,
-                          style: const TextStyle(
-                            color: AppTheme.accent,
-                            fontSize: 12,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ],
-                      const SizedBox(height: 14),
-                      _ServerStatus(server: _server),
-                      const SizedBox(height: 12),
-                      _DevicesList(clients: _server.clients),
-                      const SizedBox(height: 10),
-                      Text(
-                        'Phone and PC must be on the same Wi-Fi. Scan with the '
-                        'phone camera. Any number of phones can watch at once.',
-                        textAlign: TextAlign.center,
-                        style: TextStyle(
-                          color: col.textMuted,
-                          fontSize: 11,
-                          height: 1.4,
-                        ),
-                      ),
-                    ],
+                    _qrBlock(col, url, link!),
+                    const SizedBox(height: 14),
+                    _infoBlock(col, wide: false),
                   ],
                 ),
         ),
@@ -226,7 +257,7 @@ class _PhoneMonitorDialogState extends State<PhoneMonitorDialog> {
         if (url != null)
           TextButton.icon(
             onPressed: () {
-              Clipboard.setData(ClipboardData(text: url));
+              Clipboard.setData(ClipboardData(text: link ?? url));
               ScaffoldMessenger.maybeOf(context)?.showSnackBar(
                 const SnackBar(
                   content: Text('Link copied'),
@@ -237,6 +268,23 @@ class _PhoneMonitorDialogState extends State<PhoneMonitorDialog> {
             icon: const Icon(Icons.copy_rounded, size: 16),
             label: const Text('Copy link'),
           ),
+        // Cuts off every link handed out so far (e.g. one shared by mistake).
+        TextButton(
+          onPressed: () async {
+            await _server.resetAccessKey();
+            if (context.mounted) {
+              ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+                const SnackBar(
+                  content: Text(
+                    'New code. Phones using the old code can only watch now.',
+                  ),
+                  duration: Duration(seconds: 4),
+                ),
+              );
+            }
+          },
+          child: const Text('New code'),
+        ),
         TextButton(
           onPressed: () => Navigator.pop(context),
           child: const Text('Close', style: TextStyle(color: AppTheme.accent)),
@@ -389,8 +437,38 @@ class _DevicesList extends StatelessWidget {
                                   fontWeight: FontWeight.w600,
                                 ),
                               ),
-                              Text(
-                                '${c.ip}  ·  ${connectedFor(c.since)}',
+                              Text.rich(
+                                TextSpan(
+                                  children: [
+                                    TextSpan(
+                                      text:
+                                          c.ip,
+                                    ),
+                                    // "can control" only while the phone holds the
+                                    // current code AND has unlocked its controls.
+                                    if (c.needsReload())
+                                      const TextSpan(
+                                        text:
+                                            '  ·  view only  ·  reload the phone page',
+                                        style: TextStyle(
+                                          color: AppTheme.warning,
+                                          fontWeight: FontWeight.w700,
+                                        ),
+                                      )
+                                    else
+                                      TextSpan(
+                                        text: c.canControl
+                                            ? '  ·  can control'
+                                            : '  ·  view only',
+                                        style: c.canControl
+                                            ? const TextStyle(
+                                                color: AppTheme.accent,
+                                                fontWeight: FontWeight.w700,
+                                              )
+                                            : null,
+                                      ),
+                                  ],
+                                ),
                                 style: TextStyle(
                                   color: col.textMuted,
                                   fontSize: 11,
@@ -416,4 +494,85 @@ class _DevicesList extends StatelessWidget {
       ],
     );
   }
+}
+
+/// A glowing arc that travels around [child], over a faint static ring.
+class _RotatingOutline extends StatefulWidget {
+  final Widget child;
+  const _RotatingOutline({required this.child});
+
+  @override
+  State<_RotatingOutline> createState() => _RotatingOutlineState();
+}
+
+class _RotatingOutlineState extends State<_RotatingOutline>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _c = AnimationController(
+    vsync: this,
+    duration: const Duration(seconds: 3),
+  )..repeat();
+
+  @override
+  void dispose() {
+    _c.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: _c,
+      builder: (_, child) => CustomPaint(
+        painter: _OutlinePainter(_c.value),
+        child: Padding(padding: const EdgeInsets.all(9), child: child),
+      ),
+      child: widget.child,
+    );
+  }
+}
+
+class _OutlinePainter extends CustomPainter {
+  final double t; // 0..1, one full turn
+  _OutlinePainter(this.t);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    const radius = Radius.circular(20);
+    final rrect = RRect.fromRectAndRadius(
+      (Offset.zero & size).deflate(1.5),
+      radius,
+    );
+
+    // Faint static ring, so the frame is always there.
+    canvas.drawRRect(
+      rrect,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1
+        ..color = AppTheme.accent.withValues(alpha: 0.22),
+    );
+
+    // Comet: bright head, tail fading out behind it, turning once per cycle.
+    final sweep = SweepGradient(
+      colors: [
+        AppTheme.accent.withValues(alpha: 0),
+        AppTheme.accent.withValues(alpha: 0),
+        AppTheme.accent,
+      ],
+      stops: const [0.0, 0.55, 1.0],
+      transform: GradientRotation(t * 2 * 3.141592653589793),
+    );
+    final shader = sweep.createShader(Offset.zero & size);
+    canvas.drawRRect(
+      rrect,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.5
+        ..strokeCap = StrokeCap.round
+        ..shader = shader,
+    );
+  }
+
+  @override
+  bool shouldRepaint(_OutlinePainter old) => old.t != t;
 }

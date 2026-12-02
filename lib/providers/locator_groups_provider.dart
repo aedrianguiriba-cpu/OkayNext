@@ -1,37 +1,48 @@
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/painting.dart' show Color;
 import 'package:shared_preferences/shared_preferences.dart';
+import '../theme/app_theme.dart';
 
 class LocatorGroup {
   final String name;
   final List<String> locatorNames; // ordered
   final bool collapsed;
 
+  /// Which palette color this folder uses (see AppTheme.groupColor). Null only
+  /// for folders saved before colors existed; they are given one on load.
+  final int? colorIndex;
+
   const LocatorGroup({
     required this.name,
     required this.locatorNames,
     this.collapsed = false,
+    this.colorIndex,
   });
 
   LocatorGroup copyWith({
     String? name,
     List<String>? locatorNames,
     bool? collapsed,
+    int? colorIndex,
   }) =>
       LocatorGroup(
         name: name ?? this.name,
         locatorNames: locatorNames ?? this.locatorNames,
         collapsed: collapsed ?? this.collapsed,
+        colorIndex: colorIndex ?? this.colorIndex,
       );
 
   Map<String, dynamic> toJson() => {
         'name': name,
         'locators': locatorNames,
+        if (colorIndex != null) 'color': colorIndex,
       };
 
   factory LocatorGroup.fromJson(Map<String, dynamic> json) => LocatorGroup(
         name: json['name'] as String,
         locatorNames: (json['locators'] as List).cast<String>(),
+        colorIndex: json['color'] as int?,
       );
 }
 
@@ -253,6 +264,41 @@ class LocatorGroupsProvider extends ChangeNotifier {
     _hidden = l.hidden;
   }
 
+  /// Lowest palette color not used by [existing]; if all are taken, cycles.
+  static int _nextFreeColor(Iterable<LocatorGroup> existing) {
+    final used = existing.map((g) => g.colorIndex).whereType<int>().toSet();
+    final n = AppTheme.songColors.length;
+    for (var i = 0; i < n; i++) {
+      if (!used.contains(i)) return i;
+    }
+    return existing.length % n;
+  }
+
+  /// Gives a color to every folder that has none (saved before colors existed),
+  /// without changing the ones that already have one.
+  static List<LocatorGroup> _withColors(List<LocatorGroup> groups) {
+    final out = <LocatorGroup>[];
+    for (final g in groups) {
+      if (g.colorIndex != null) {
+        out.add(g);
+        continue;
+      }
+      // Avoid colors already used by folders that have one, and by the ones
+      // just handed out in this pass.
+      final taken = [...groups.where((x) => x.colorIndex != null), ...out];
+      out.add(g.copyWith(colorIndex: _nextFreeColor(taken)));
+    }
+    return out;
+  }
+
+  Future<void> setGroupColor(String groupName, int colorIndex) async {
+    _groups = _groups
+        .map((g) => g.name == groupName ? g.copyWith(colorIndex: colorIndex) : g)
+        .toList();
+    notifyListeners();
+    await _save();
+  }
+
   String _newId() => 'sl_${DateTime.now().microsecondsSinceEpoch}';
 
   /// Creates a setlist containing only [included] and switches to it.
@@ -366,6 +412,15 @@ class LocatorGroupsProvider extends ChangeNotifier {
 
   bool isGrouped(String locatorName) => groupOf(locatorName) != null;
 
+  /// The color a song has in the song list when it sits in a folder (its shade
+  /// of the folder's color); null for a song that is not in a folder.
+  Color? folderShadeFor(String locatorName) {
+    final g = groupOf(locatorName);
+    if (g == null) return null;
+    return AppTheme.groupShade(AppTheme.groupColor(g.colorIndex),
+        g.locatorNames.indexOf(locatorName), g.locatorNames.length);
+  }
+
   /// Ordered top-level slots reconciled against current locators + groups.
   List<TopLevelSlot> topSlots(List<String> allNames) {
     // Songs excluded from the active setlist never get a slot.
@@ -415,7 +470,10 @@ class LocatorGroupsProvider extends ChangeNotifier {
       return g.copyWith(locatorNames: remaining);
     }).where((g) => g.locatorNames.isNotEmpty).toList();
 
-    _groups.add(LocatorGroup(name: name, locatorNames: locatorNames));
+    _groups.add(LocatorGroup(
+        name: name,
+        locatorNames: locatorNames,
+        colorIndex: _nextFreeColor(_groups)));
     // Remove individual loc slots; group slot will be appended by topSlots()
     _topOrder.removeWhere((k) =>
         k.startsWith('loc:') && locatorNames.contains(k.substring(4)));
@@ -580,6 +638,9 @@ class LocatorGroupsProvider extends ChangeNotifier {
           (legacyGroups.isNotEmpty || legacyOrder.isNotEmpty)) {
         main.groups = legacyGroups;
         main.topOrder = legacyOrder;
+      }
+      for (final l in _lists) {
+        l.groups = _withColors(l.groups);
       }
       _activate(_activeId);
 
